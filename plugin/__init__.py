@@ -218,7 +218,7 @@ def _h_fact_decision_add(args: Dict[str, Any], **kw: Any) -> str:
             (decision_key or None, title, "active", summary, rationale, source_file),
         )
         fs.touch_activity(db_path)
-    except sqlite_err(db_path) as exc:
+    except Exception as exc:
         return _err(f"写入失败: {exc}")
     return _ok(message="decision 已记录", title=title)
 
@@ -343,11 +343,6 @@ def _h_fact_journal_upsert(args: Dict[str, Any], **kw: Any) -> str:
     except Exception as exc:
         return _err(f"写入失败: {exc}")
     return _ok(message="journal 已写入/更新", journal_id=jid, name=name)
-
-
-def sqlite_err(db_path):  # placeholder to keep older naming; actual excepts below
-    import sqlite3
-    return sqlite3.Error
 
 
 # ---------------------------------------------------------------------------

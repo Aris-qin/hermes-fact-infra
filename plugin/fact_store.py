@@ -81,7 +81,8 @@ _PROJECT_TABLES = {
             verdict TEXT DEFAULT 'pending',
             run_at TEXT,
             notes TEXT,
-            created_at TEXT DEFAULT (datetime('now'))
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
         )
     """,
 }
@@ -90,7 +91,7 @@ _CENTRAL_TABLES = {
     "journals": """
         CREATE TABLE IF NOT EXISTS journals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
+            name TEXT NOT NULL UNIQUE,
             publisher TEXT, abbrev TEXT, issn TEXT,
             if_year TEXT, if_value TEXT, jcr_quartile TEXT,
             abstract_format TEXT, abstract_max_words INTEGER,
@@ -131,11 +132,22 @@ _CENTRAL_TABLES = {
 def central_db_path() -> str:
     """The central fact-index lives at the *global* Hermes home (shared across
     profiles): <real HOME>/.hermes/fact-index.db. Journals and the project
-    registry are profile-independent reference data."""
-    # plugins_dir = ~/.hermes/plugins/fact-infra  ->  home = plugins_dir.parents[1]
+    registry are profile-independent reference data.
+
+    Resolution order:
+      1. FACT_INDEX_DB env override (tests / special deployments)
+      2. nearest ancestor directory named `.hermes` (works for both the
+         installed layout ~/.hermes/plugins/fact-infra and other layouts)
+      3. fallback: Path.home()/.hermes/fact-index.db
+    """
+    override = os.environ.get("FACT_INDEX_DB")
+    if override:
+        return override
     plugins_dir = Path(__file__).resolve().parent
-    home = plugins_dir.parents[1]
-    return str(home / "fact-index.db")
+    for anc in plugins_dir.parents:
+        if anc.name == ".hermes":
+            return str(anc / "fact-index.db")
+    return str(Path.home() / ".hermes" / "fact-index.db")
 
 
 def project_db_path(project_dir: str) -> str:
@@ -162,6 +174,8 @@ def _get_conn(db_path: str) -> sqlite3.Connection:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
+        # Enable WAL mode for better concurrent write safety
+        conn.execute("PRAGMA journal_mode=WAL")
         setattr(_local, key, conn)
     return conn
 
@@ -182,13 +196,31 @@ def _rows(db_path: str, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Idempotent schema migrations for pre-existing project DBs.
+
+    v1 → v1.1: experiments 表补 updated_at（Claude Code 完善后新库自带；
+    存量库 CREATE IF NOT EXISTS 不会加列，这里显式补）。"""
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()]
+        if "updated_at" not in cols:
+            conn.execute(
+                "ALTER TABLE experiments ADD COLUMN updated_at TEXT DEFAULT (datetime('now'))"
+            )
+            conn.commit()
+    except sqlite3.Error:
+        pass  # 表不存在等场景不阻塞
+
+
 def init_project_db(project_dir: str, slug: str) -> str:
     """Create (if missing) the per-project fact.db and return its path."""
     db_path = project_db_path(project_dir)
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     try:
         for ddl in _PROJECT_TABLES.values():
             conn.execute(ddl)
+        _migrate(conn)
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
             ("schema_version", str(SCHEMA_VERSION)),
@@ -203,13 +235,32 @@ def init_project_db(project_dir: str, slug: str) -> str:
     return db_path
 
 
+def _central_migrate(conn: sqlite3.Connection) -> None:
+    """Idempotent central index migrations.
+
+    journals.name 唯一约束（upsert 前提）：清理历史重复行 + 建唯一索引
+    （存量表没有 UNIQUE 列定义）。"""
+    try:
+        # 去重：每个 name 保留最早一行
+        conn.execute(
+            "DELETE FROM journals WHERE id NOT IN "
+            "(SELECT MIN(id) FROM journals GROUP BY name)"
+        )
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+        conn.commit()
+    except sqlite3.Error:
+        pass
+
+
 def init_central_db() -> str:
     """Create (if missing) the central fact-index.db and return its path."""
     db_path = central_db_path()
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     try:
         for ddl in _CENTRAL_TABLES.values():
             conn.execute(ddl)
+        _central_migrate(conn)
         conn.commit()
     finally:
         conn.close()
@@ -271,7 +322,9 @@ def resolve_project_db(project: str, cwd: str = "") -> Optional[str]:
 
 def status_of(db_path: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
-    for table in ("tasks", "decisions", "issues", "experiments"):
+    # Whitelist tables to prevent SQL injection
+    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+    for table in allowed_tables:
         try:
             out[table] = _rows(db_path, f"SELECT COUNT(*) AS n FROM {table}")[0]["n"]
         except sqlite3.Error:
@@ -284,7 +337,11 @@ def status_of(db_path: str) -> Dict[str, Any]:
 
 
 def _recent(db_path: str, table: str, limit: int = 5) -> List[Dict[str, Any]]:
-    order_col = "updated_at" if table != "experiments" else "created_at"
+    # Whitelist tables to prevent SQL injection
+    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+    if table not in allowed_tables:
+        return []
+    order_col = "updated_at" if table != "experiments" else "updated_at"
     try:
         return _rows(db_path, f"SELECT * FROM {table} ORDER BY {order_col} DESC LIMIT ?", (limit,))
     except sqlite3.Error:
