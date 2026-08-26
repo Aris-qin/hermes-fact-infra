@@ -1,0 +1,5 @@
+name: fact-infra
+version: 0.1.0
+description: "科研项目管理的事实真相源（Fact Layer）。每项目一个 fact.db（tasks/decisions/issues/experiments）+ 中央期刊画像库 journals。与 kanban 不同层级：kanban 管任务执行，fact 管事实记录。"
+author: "Q + adai"
+requires_env: []
