@@ -137,7 +137,7 @@ ALTER experiments ADD goal_id INTEGER NULL;
 | `fact_status` | 改造。输出加"当前位置"段：meta.current_phase + 最近 3 条 events。**goals 段输出规格（评审 C-2）：全部 active goal 逐条列出 + 各 phase 的 done 计数；完成度按 status 聚合、不按 current_phase 过滤；跨 phase 闭环的 goal 保持原归属 phase 标签**。**自带 stale 提示（评审 K8）**：输出 last_activity 年龄 + goals 全 open 警告——不依赖 resume skill 被触发，任何会话调一次就看到 |
 | `fact_query` | 改造（评审 K1）：白名单扩 goals/events（现状 status_of 与 fact_query 两处硬编码 4 表），补 goal 明细查询能力 |
 | `fact_archive` | 改造 v2。自检（goals 未闭环清单、open issues 去向）→ 拦截或通过 → registry 标 archived + archived_at → **db_path 更新为归档新路径（复用 rebind 机制，评审 K9）**。**拦截语义（评审 C-7）：警告 + force=true 才执行，不硬失败**。**顺序约定（K9）：先 fact_archive 自检、后 mv 目录**。目录 mv 仍由 agent 人工执行 |
-| `fact_index` | 改造。按 category/status 过滤 + 每行 os.path.exists 健康检查，失联标 stale 并提示 fact_rebind |
+| `fact_index` | 改造。按 category/status 过滤 + 每行 os.path.exists 健康检查，失联标 stale 并提示 fact_rebind；**每行带 last_activity 年龄提示（评审 b3d478 建议：stale 一眼可见，M1 顺手做）** |
 | ★统一迁移入口（评审 C3） | `resolve_project_db` 命中后统一跑版本化 `_migrate_v2`：读 meta.schema_version，按版本阶梯执行 ALTER/CREATE，写回版本号。不再依赖 fact_init 触发——这是存量库拿到新表的唯一机制 |
 
 ### 2.4 适时更新机制（P6/P7 治理，评审 C7 修订：三节点 → 四节点）
