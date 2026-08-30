@@ -69,7 +69,7 @@ Review bot（volcengine-agent/glm-5-3-flash，session 20260830_220351_8fc41f）�
 | K13 | phase_set 软守卫（切 phase 时列出未闭环 goals + confirm 字段）；**goals nudge**（写入工具回包在 48h 无 progress 且有 active goals 时附一行提醒） | 各 1/7 | §2.3 采纳（软守卫进 fact_phase_set；nudge 列为 M3 可选项） |
 | K14 | **模板快照进 meta**：init 时把该类型 phase 序列存项目库，改模板不影响存量 | 1/7 | 采纳，写进 §2.2 events 段说明 |
 
-未采纳（记录在案）：a2f74daa 份建议 phase_set"不校验顺序"与 cdf902 份"confirm 软守卫"同时采纳不冲突（跳转自由 + 切换前知情）；230d595 份建议砍 grant/revision/patent 模板到两套——不采纳（模板只是静态常量，零维护成本，上线后按实际项目逐个启用）；**348e6b 建议把 touch_activity 挂到 fact_status/fact_query（只读工具）——拒绝：K8 设计的前提就是只读工具不刷 last_activity，否则 staleness 检测永远读不到"落后"状态，自相矛盾**。
+未采纳（记录在案）：a2f74daa 份建议 phase_set"不校验顺序"与 cdf902 份"confirm 软守卫"同时采纳不冲突（跳转自由 + 切换前知情）；230d595 份建议砍 grant/revision/patent 模板到两套——不采纳（模板只是静态常量，零维护成本，上线后按实际项目逐个启用）；**348e6b 建议把 touch_activity 挂到 fact_status/fact_query（只读工具）——拒绝：K8 设计的前提就是只读工具不刷 last_activity，否则 staleness 检测永远读不到"落后"状态，自相矛盾**。**分歧待 Q 拍板：d66cb3 建议 done_criteria 用 schema 级 NOT NULL（创建时必填）；与 K7 多数共识（工具层 _need 必填 + 回填豁免，3/7）冲突——维持 K7：NOT NULL 会逼"先占位后补判据"的人当场编判据，工具层必填既强制又留活路**。
 
 ## 2. 产品设计
 
@@ -141,13 +141,13 @@ ALTER experiments ADD goal_id INTEGER NULL;
 | `fact_query` | 改造（评审 K1）：白名单扩 goals/events（现状 status_of 与 fact_query 两处硬编码 4 表），补 goal 明细查询能力 |
 | `fact_archive` | 改造 v2。自检（goals 未闭环清单、open issues 去向）→ 拦截或通过 → registry 标 archived + archived_at → **db_path 更新为归档新路径（复用 rebind 机制，评审 K9）**。**拦截语义（评审 C-7）：警告 + force=true 才执行，不硬失败**。**归档语义 = 封存只读（348e6b）：resolve_project_db 对 archived 行明确报"已归档，路径 X"**。**顺序约定（K9）：先 fact_archive 自检、后 mv 目录**。目录 mv 仍由 agent 人工执行。**归档后输出访问方式说明（348e6b）** |
 | `fact_index` | 改造。按 category/status 过滤 + 每行 os.path.exists 健康检查，失联标 stale 并提示 fact_rebind；**每行带 last_activity 年龄提示（评审 b3d478 建议：stale 一眼可见，M1 顺手做）** |
-| ★统一迁移入口（评审 C3） | `resolve_project_db` 命中后统一跑版本化 `_migrate_v2`：读 meta.schema_version，按版本阶梯执行 ALTER/CREATE，写回版本号。不再依赖 fact_init 触发——这是存量库拿到新表的唯一机制 |
+| ★统一迁移入口（评审 C3） | `resolve_project_db` 命中后统一跑版本化 `_migrate_v2`：读 meta.schema_version，按版本阶梯执行 ALTER/CREATE（1→1.1→2 分步），**全部成功才写回新版本号；现有 `except sqlite3.Error: pass` 改为抛出——迁移失败必须让工具调用显式失败（d66cb3），不再吞错**。不再依赖 fact_init 触发——这是存量库拿到新表的唯一机制 |
 
 ### 2.4 适时更新机制（P6/P7 治理，评审 C7 修订：三节点 → 四节点）
 
 1. **写入时**：goal 完成、phase 切换自动落 events（联动；touch_activity 已有 7 个调用点覆盖所有写型工具，基础设施现成）。
 2. **会话收尾**：skill 约定——项目会话结束前 `fact_note_add` 一条当日进展（写进 adai-orchestrator / research-project-resume）。**风险明文化（评审 C7）：本节点与 P6 同源，agent 忘了收尾则失效，stale 无上界，恢复依赖节点 3/4**。
-3. **会话恢复**：resume skill 补一步——拉 fact_status；**progress.md mtime 升格为正式信号（评审 C7 第四节点并入此处）：fact.db 最新写入 < progress.md mtime 即提示补记**。**双条件防误报（评审 C-9）：仅当 `now − last_activity_at > 14d` 且 `fact.db mtime 落后于项目目录最新文件 mtime` 才提示——目录也没动静的真休眠项目不打扰**；14 天阈值可配（meta 或 plugin.yaml）。
+3. **会话恢复**：resume skill 补一步——拉 fact_status；**progress.md mtime 升格为正式信号（评审 C7 第四节点并入此处）：fact.db 最新写入 < progress.md mtime 即提示补记**。**双条件防误报（评审 C-9）：仅当 `now − last_activity_at > 14d` 且 `fact.db mtime 落后于项目目录最新文件 mtime` 才提示——目录也没动静的真休眠项目不打扰**；阈值可配（meta 或 plugin.yaml；默认 14d，d66cb3 建议 7d，Q 定）。
 4. **goals 全 open 但目录有近期改动** → 提示补记/补建 goal。
 
 events.md 与 fact.db 漂移治理：resume 检查时对比时间戳，不一致提示同步。约定式而非强制式，残余风险已明文化。**注（348e6b）：插件 __init__.py L9 docstring"不做 markdown 双写"与本文 progress.md 同步写策略表述冲突，M2 一并改 docstring。**
@@ -171,7 +171,7 @@ events.md 与 fact.db 漂移治理：resume 检查时对比时间戳，不一致
 
 ## 4. 存量数据迁移
 
-回填脚本（scripts/backfill_registry.py）：扫 `/workspace/projects/*/fact.db` + progress.md → 输出预览（建议 category / goals 骨架 / phase 推断）→ Q 逐项确认 → 执行。**脚本只做预览和执行，判断由 Q 完成**（符合"逐项确认再迁"偏好）。
+回填脚本（scripts/backfill_registry.py）：扫 `/workspace/projects/*/fact.db` + progress.md → 输出预览（建议 category / goals 骨架 / phase 推断）→ Q 逐项确认 → 执行。**脚本只做预览和执行，判断由 Q 完成**（符合"逐项确认再迁"偏好）。**注册口径（d66cb3）：顶层 20 目录 − fact-infra-plugin 自身 = 19 候选；排除中文目录 4 项（K11）→ 约 15 个注册候选；mihomo-mcp / reviewer-workflow 等基建目录算不算，M2 预览时由 Q 逐项定**。
 
 - coil-control：COIL-FLOW/COIL-PRODUCT-01/COIL-TECH-01~04 决策保留，另建 goals（模块①~④ done，⑤⑥ active）；**COIL-FLOW 原决策标 superseded（评审 K10）**——流程已升级为 phase+goals 结构，不再由单条 decision 承载
 - coil-sim：7 tasks 挂到对应 goal（路线 H/A done；C1/COMSOL blocked 归"迭代生成"）；**multiparticle 子项目表达（348e6b 二选一）：取 category=engineering + goals 扁平化，registry 不加 parent_slug 列（保持 registry 最小面）**
