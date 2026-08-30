@@ -132,9 +132,9 @@ ALTER experiments ADD goal_id INTEGER NULL;
 | `fact_note_add` | 新增。写 events 日志（"走到哪了"，与 decision 的"为什么这么定"区分） |
 | `fact_rebind` | 新增。修 registry 路径失联；**顺手扩为状态修复工具（评审 C6）**：db 存在但 registry=archived 时提示 Q 确认后恢复 active（堵 P10） |
 | `fact_init` | 改造。问 project_type → 写 phase 模板 + goals 骨架 + 注册 registry（P2：建档即注册） |
-| `fact_status` | 改造。输出加"当前位置"段：meta.current_phase + 各 goal 完成度 + 最近 3 条 events。**自带 stale 提示（评审 K8）**：输出 last_activity 年龄 + goals 全 open 警告——不依赖 resume skill 被触发，任何会话调一次就看到 |
+| `fact_status` | 改造。输出加"当前位置"段：meta.current_phase + 最近 3 条 events。**goals 段输出规格（评审 C-2）：全部 active goal 逐条列出 + 各 phase 的 done 计数；完成度按 status 聚合、不按 current_phase 过滤；跨 phase 闭环的 goal 保持原归属 phase 标签**。**自带 stale 提示（评审 K8）**：输出 last_activity 年龄 + goals 全 open 警告——不依赖 resume skill 被触发，任何会话调一次就看到 |
 | `fact_query` | 改造（评审 K1）：白名单扩 goals/events（现状 status_of 与 fact_query 两处硬编码 4 表），补 goal 明细查询能力 |
-| `fact_archive` | 改造 v2。自检（goals 未闭环清单、open issues 去向）→ 拦截或通过 → registry 标 archived + archived_at → **db_path 更新为归档新路径（复用 rebind，评审 K9）**。**顺序约定：先 fact_archive 自检、后 mv 目录**。目录 mv 仍由 agent 人工执行 |
+| `fact_archive` | 改造 v2。自检（goals 未闭环清单、open issues 去向）→ 拦截或通过 → registry 标 archived + archived_at → **db_path 更新为归档新路径（复用 rebind 机制，评审 K9）**。**拦截语义（评审 C-7）：警告 + force=true 才执行，不硬失败**。**顺序约定（K9）：先 fact_archive 自检、后 mv 目录**。目录 mv 仍由 agent 人工执行 |
 | `fact_index` | 改造。按 category/status 过滤 + 每行 os.path.exists 健康检查，失联标 stale 并提示 fact_rebind |
 | ★统一迁移入口（评审 C3） | `resolve_project_db` 命中后统一跑版本化 `_migrate_v2`：读 meta.schema_version，按版本阶梯执行 ALTER/CREATE，写回版本号。不再依赖 fact_init 触发——这是存量库拿到新表的唯一机制 |
 
@@ -142,7 +142,7 @@ ALTER experiments ADD goal_id INTEGER NULL;
 
 1. **写入时**：goal 完成、phase 切换自动落 events（联动；touch_activity 已有 7 个调用点覆盖所有写型工具，基础设施现成）。
 2. **会话收尾**：skill 约定——项目会话结束前 `fact_note_add` 一条当日进展（写进 adai-orchestrator / research-project-resume）。**风险明文化（评审 C7）：本节点与 P6 同源，agent 忘了收尾则失效，stale 无上界，恢复依赖节点 3/4**。
-3. **会话恢复**：resume skill 补一步——拉 fact_status；**progress.md mtime 升格为正式信号（评审 C7 第四节点并入此处）：fact.db 最新写入 < progress.md mtime 即提示补记**。
+3. **会话恢复**：resume skill 补一步——拉 fact_status；**progress.md mtime 升格为正式信号（评审 C7 第四节点并入此处）：fact.db 最新写入 < progress.md mtime 即提示补记**。**双条件防误报（评审 C-9）：仅当 `now − last_activity_at > 14d` 且 `fact.db mtime 落后于项目目录最新文件 mtime` 才提示——目录也没动静的真休眠项目不打扰**；14 天阈值可配（meta 或 plugin.yaml）。
 4. **goals 全 open 但目录有近期改动** → 提示补记/补建 goal。
 
 events.md 与 fact.db 漂移治理：resume 检查时对比时间戳，不一致提示同步。约定式而非强制式，残余风险已明文化。
