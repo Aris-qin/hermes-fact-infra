@@ -106,6 +106,8 @@ L2 事实层    4 表 + events —— 决策/问题/实验/任务/进展的逐�
 
 **改类型迁移规则（评审 b236bb C-7）**：`fact_init` 重跑换 project_type 时——goals 保留、current_phase 重置为新模板首段、自动记一条 events。类型判定错了不至于毁掉已建的目标层。
 
+**goal 归属补充（评审 a40801）**：goals.phase 允许 NULL = 项目级目标（不归属单一阶段的整体目标）；NULL 归属 goal 在 fact_status 单独一行展示。goal status 为 abandoned 时视同已闭环（M3 归档自检、goal 闭环检查同口径）。
+
 ### 2.2 新增数据模型（v0.2.0）
 
 ```sql
@@ -181,5 +183,6 @@ events.md 与 fact.db 漂移治理：resume 检查时对比时间戳，不一致
 |---|---|---|
 | 回填自动化程度 | 脚本预览 + 人工确认，不用 LLM 自动判断 | 确认 |
 | progress.md 漂移残余风险 | ★失效模式下 stale 无上界，恢复依赖 resume 提示 + 人工补记（评审 C7 明文化） | 接受与否 |
+| **归档根规范化（评审 a40801 提出，Q 定）** | 现状两个归档区并存（`_archive/` 8+分组、`已完成归档/` 10 项，nsfc-egfr 双份）。建议：定 `_archive/` 为唯一归档根（`已完成归档/` 合并或软链）；fact_index 对 archived 项目 path_exists=False 只提示不报警；M3 归档验证用例路径按新根写。**注意：`已完成归档/` 是 Q 近期实际在用的区（8-30 刚归 2 项），动不动由 Q 拍板** | 待 Q 定 |
 | 多入口并发写 fact.db | SQLite WAL 已开（fact_store.py:178 实核），实际单写者为主，风险低 | 知悉即可 |
 | phase 枚举是否够表达 | C4 修订后 7 类型上线，不够再加 | 用中观察 |
