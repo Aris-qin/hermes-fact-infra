@@ -1,7 +1,7 @@
 # fact-infra v2 产品方案（v1.1 定稿，2026-08-30）
 
 > 状态：**产品方案定稿 v1.1**。评审记录见同目录 review-bot-20260830.md；下接技术方案 → 迭代生成（迭代-测试闭环）→ 验证。
-> v1.0 整合首轮评审 C1-C9；**v1.1 增量整合 8 份独立评审**（同一草案发 reviewer bot 8 次泛化重评，7 份有效产出，M0 已执行），关键收敛见 §1.6。
+> v1.0 整合首轮评审 C1-C9；**v1.1 增量整合 8 份独立评审**（重复派发两批：21:39-22:01 批全败于后台 shell 无 PATH，22:02 批 8 份全部成功，M0 已执行），关键收敛见 §1.6。
 > 本版决策记录：fact-infra-plugin/fact.db DECISION #1（采纳 C1-C9）+ DECISION #2（8 评审收敛）。
 
 ## 0. 定位声明
@@ -50,7 +50,7 @@ Review bot（volcengine-agent/glm-5-3-flash，session 20260830_220351_8fc41f）�
 
 ## 1.6 八评审收敛记录（v1.1 增量，2026-08-30 深夜）
 
-同日 22:02-22:04 该草案被重复派发 8 次（操作失误，同一 prompt 泛化变体），7 份成功产出独立评审。**架构层零翻案**：三层模型、phase 单一真源、done_criteria 强制、不做 daemon、M1→M3 依赖顺序在全部 7 份中成立。增量共识（已全部采纳）：
+同日该草案被重复派发两批（21:39-22:04，操作失误，同一 prompt 泛化变体）：21:39-22:01 批全部失败（后台 shell 无 PATH，`hermes: command not found`），22:02 批 8 个全部成功——**8 份独立评审，全部逐条消化**。下表共识度计数（x/7）为撰写时已读 7 份的快照；第 8 份（cb1e30，220300）送达未改变任何采纳结论，其独有增量见补遗⑦（glob 递归/回填 done 警告/否决落档/迁移备份/init 措辞）。**架构层零翻案**：三层模型、phase 单一真源、done_criteria 强制、不做 daemon、M1→M3 依赖顺序在全部 7 份中成立。增量共识（已全部采纳）：
 
 | # | 收敛意见 | 出处（共识度） | 处置 |
 |---|---|---|---|
@@ -69,7 +69,7 @@ Review bot（volcengine-agent/glm-5-3-flash，session 20260830_220351_8fc41f）�
 | K13 | phase_set 软守卫（切 phase 时列出未闭环 goals + confirm 字段）；**goals nudge**（写入工具回包在 48h 无 progress 且有 active goals 时附一行提醒） | 各 1/7 | §2.3 采纳（软守卫进 fact_phase_set；nudge 列为 M3 可选项） |
 | K14 | **模板快照进 meta**：init 时把该类型 phase 序列存项目库，改模板不影响存量 | 1/7 | 采纳，写进 §2.2 events 段说明 |
 
-未采纳（记录在案）：a2f74daa 份建议 phase_set"不校验顺序"与 cdf902 份"confirm 软守卫"同时采纳不冲突（跳转自由 + 切换前知情）；230d595 份建议砍 grant/revision/patent 模板到两套——不采纳（模板只是静态常量，零维护成本，上线后按实际项目逐个启用）；**348e6b 建议把 touch_activity 挂到 fact_status/fact_query（只读工具）——拒绝：K8 设计的前提就是只读工具不刷 last_activity，否则 staleness 检测永远读不到"落后"状态，自相矛盾**。**分歧待 Q 拍板：d66cb3 建议 done_criteria 用 schema 级 NOT NULL（创建时必填）；与 K7 多数共识（工具层 _need 必填 + 回填豁免，3/7）冲突——维持 K7：NOT NULL 会逼"先占位后补判据"的人当场编判据，工具层必填既强制又留活路**。
+未采纳（记录在案）：a2f74daa 份建议 phase_set"不校验顺序"与 cdf902 份"confirm 软守卫"同时采纳不冲突（跳转自由 + 切换前知情）；230d595/cb1e30 份建议砍 grant/revision/patent 模板到两套——不采纳（模板只是静态常量，零维护成本，上线后按实际项目逐个启用）；**348e6b 建议把 touch_activity 挂到 fact_status/fact_query（只读工具）——拒绝：K8 设计的前提就是只读工具不刷 last_activity，否则 staleness 检测永远读不到"落后"状态，自相矛盾**。**分歧待 Q 拍板：d66cb3 建议 done_criteria 用 schema 级 NOT NULL（创建时必填）；与 K7 多数共识（工具层 _need 必填 + 回填豁免，3/7）冲突——维持 K7：NOT NULL 会逼"先占位后补判据"的人当场编判据，工具层必填既强制又留活路**。
 
 ## 2. 产品设计
 
@@ -106,7 +106,7 @@ L2 事实层    4 表 + events —— 决策/问题/实验/任务/进展的逐�
 
 **改类型迁移规则（评审 b236bb C-7）**：`fact_init` 重跑换 project_type 时——goals 保留、current_phase 重置为新模板首段、自动记一条 events。类型判定错了不至于毁掉已建的目标层。
 
-**goal 归属补充（评审 a40801）**：goals.phase 允许 NULL = 项目级目标（不归属单一阶段的整体目标）；NULL 归属 goal 在 fact_status 单独一行展示。goal status 为 abandoned 时视同已闭环（M3 归档自检、goal 闭环检查同口径）。
+**goal 归属补充（评审 a40801）**：goals.phase 允许 NULL = 项目级目标（不归属单一阶段的整体目标）；NULL 归属 goal 在 fact_status 单独一行展示。goal status 为 abandoned 时视同已闭环（M3 归档自检、goal 闭环检查同口径）。**回填豁免的边界（cb1e30 B6）：回填/存量 goal 的 done_criteria 允许空，但 `status→done` 且判据为空时警告不拦截——强制与豁免的边界写进工具 spec**。
 
 ### 2.2 新增数据模型（v0.2.0）
 
@@ -136,7 +136,7 @@ ALTER experiments ADD goal_id INTEGER NULL;
 | `fact_phase_set` | 新增。只写 meta.current_phase（唯一真源），自动记 events。**软守卫（评审 K13）**：当前 phase 有未闭环 goals 时列出清单、要求 confirm=true；**软约束（K3）**：模板外 phase 警告但放行，不做顺序状态机 |
 | `fact_note_add` | 新增。写 events 日志（"走到哪了"，与 decision 的"为什么这么定"区分） |
 | `fact_rebind` | 新增。修 registry 路径失联；**顺手扩为状态修复工具（评审 C6）**：db 存在但 registry=archived 时提示 Q 确认后恢复 active（堵 P10） |
-| `fact_init` | 改造。问 project_type → 写 phase 模板 + goals 骨架 + 注册 registry（P2：建档即注册） |
+| `fact_init` | 改造。**新增必填参数 project_type（cb1e30 B9 措辞修正：工具无交互能力，"问"实为"由调用方 agent 传入"）** → 写 phase 模板快照 + goals 骨架 + 注册 registry（P2：建档即注册） |
 | `fact_status` | 改造。输出加"当前位置"段：meta.current_phase + 最近 3 条 events。**goals 段输出规格（评审 C-2）：全部 active goal 逐条列出 + 各 phase 的 done 计数；完成度按 status 聚合、不按 current_phase 过滤；跨 phase 闭环的 goal 保持原归属 phase 标签**。**自带 stale 提示（评审 K8）**：输出 last_activity 年龄 + goals 全 open 警告——不依赖 resume skill 被触发，任何会话调一次就看到。**交叉校验（348e6b）**：current_phase 与 goal 状态明显脱钩（如 phase 已到"验证"但产品设计 goal 全 open）→ 输出警告 |
 | `fact_query` | 改造（评审 K1）：白名单扩 goals/events（现状 status_of 与 fact_query 两处硬编码 4 表），补 goal 明细查询能力 |
 | `fact_archive` | 改造 v2。自检（goals 未闭环清单、open issues 去向）→ 拦截或通过 → registry 标 archived + archived_at → **db_path 更新为归档新路径（复用 rebind 机制，评审 K9）**。**拦截语义（评审 C-7）：警告 + force=true 才执行，不硬失败**。**归档语义 = 封存只读（348e6b）：resolve_project_db 对 archived 行明确报"已归档，路径 X"**。**顺序约定（K9）：先 fact_archive 自检、后 mv 目录**。目录 mv 仍由 agent 人工执行。**归档后输出访问方式说明（348e6b）** |
@@ -163,15 +163,15 @@ events.md 与 fact.db 漂移治理：resume 检查时对比时间戳，不一致
 
 | 里程碑 | 内容 | 验收 |
 |---|---|---|
-| **M1 治本修复**（~半天；K6 修订：只做治本，补注册挪 M2） | ① ~~git 仓库核对~~ **已完成（M0，commit 175b337）**：.gitignore 建好、fact.db 移出跟踪、安装目录 2 个游离 0 字节库已删 ② fact_rebind + fact_index 健康检查 ③ **resolve 兜底修复（评审 C2）**：删除第 3 兜底或改为"目录存在**且** fact.db 存在才返回，否则 None+报错"；`_get_conn` 写路径加存在校验 ④ 清理 0 字节僵尸库（magnetic-coil-sim/fact.db；安装目录 2 个已在 M0 清掉） ⑤ 修 multiparticle-sim 失联 | pytest 隔离库测试（FACT_INDEX_DB override）+ registry↔实库 1:1 对账（含僵尸处置记录）+ 对不存在的目录跑 fact_status 应报错而非静默建库 |
-| **M2 目标层 + 迁移入口 + 注册回填**（评审 C9 + K6：估时 **2 天**） | goals/events 表 + phase 枚举模板（7 类型，快照进项目 meta）+ goal/phase/note 工具（含闭环检查 + 软守卫）+ fact_status/fact_query 改造 + **统一迁移入口 _migrate_v2（评审 C3）** + **注册回填（从 M1 挪入，K6）：backfill_registry.py 扫描 → 预览 → Q 逐项确认（中文目录 4 项目排除，K11）** + plugin.yaml 升 0.2.0 | 单元测试 + 5 个现存 fact.db 空跑迁移（schema_version=2 断言）+ coil-control 实库回填演练（预览 diff → Q 确认 → 执行，git tag m2-backfill） |
+| **M1 治本修复**（~半天；K6 修订：只做治本，补注册挪 M2） | ① ~~git 仓库核对~~ **已完成（M0，commit 175b337）**：.gitignore 建好、fact.db 移出跟踪、安装目录 2 个游离 0 字节库已删 ② fact_rebind + fact_index 健康检查 ③ **resolve 兜底修复（评审 C2）**：删除第 3 兜底或改为"目录存在**且** fact.db 存在才返回，否则 None+报错"；`_get_conn` 写路径加存在校验 ④ 清理 0 字节僵尸库（magnetic-coil-sim/fact.db；安装目录 2 个已在 M0 清掉）⑤ 修 multiparticle-sim 失联 **⑥ 关键否决落档（cb1e30 B7 批评成立：daemon 否决此前是口口相传，未落库）——补一条 decision 记录否决理由（无 session 钩子 + 单用户收益/成本不匹配 + 资源路线已由 WebUI 自身承担）** | pytest 隔离库测试（FACT_INDEX_DB override）+ registry↔实库 1:1 对账（含僵尸处置记录）+ 对不存在的目录跑 fact_status 应报错而非静默建库 |
+| **M2 目标层 + 迁移入口 + 注册回填**（评审 C9 + K6：估时 **2 天**） | goals/events 表 + phase 枚举模板（7 类型，快照进项目 meta）+ goal/phase/note 工具（含闭环检查 + 软守卫）+ fact_status/fact_query 改造 + **统一迁移入口 _migrate_v2（评审 C3）** + **注册回填（从 M1 挪入，K6）：backfill_registry.py 扫描 → 预览 → Q 逐项确认（中文目录 4 项目排除，K11）** + plugin.yaml 升 0.2.0 | 单元测试 + 5 个现存 fact.db 空跑迁移（schema_version=2 断言）+ coil-control 实库回填演练（预览 diff → Q 确认 → 执行，git tag m2-backfill）。**迁移安全网（cb1e30 B8）：schema 迁移与回填同等破坏性——备份 → 迁移 → 校验行数 → 确认；补"旧 v1 库打开自动获得新列"测试** |
 | **M3 归档与时效**（评审 C9：前置 git 后半天可保） | fact_archive v2 自检拦截 + init 改造 + fact_rebind 再激活扩展 + **resume skill 补步骤（K5 交付归属：改 q-hf profile 的 research-project-resume——插件 repo 管不到 profile skills，交付物单列）** + 可选：写入工具回包 goals nudge（K13）+ skill 文档更新 + 部署同步（仓库 → 安装副本）。**里程碑完成定义（348e6b）：每个 M 结束时 installed 与 repo 内容一致（md5 对比）** | 归档自检测试对象（348e6b 修正）：**用有 fact.db 的项目演练**——mianshang/sheng-ziran 测试前补建 fact.db（走 fact_init + 归档类型），或另造一个带库的测试项目；造 open issue 项目（应拦截）+ 再激活演练（P10 场景）+ resume 输出出现 fact_status 段 |
 
 版本 0.1.0 → 0.2.0；每里程碑一个 git commit；M3 后推 GitHub（Aris-qin/hermes-fact-infra，PAT 走 q-hf config mcp_servers.github）。
 
 ## 4. 存量数据迁移
 
-回填脚本（scripts/backfill_registry.py）：扫 `/workspace/projects/*/fact.db` + progress.md → 输出预览（建议 category / goals 骨架 / phase 推断）→ Q 逐项确认 → 执行。**脚本只做预览和执行，判断由 Q 完成**（符合"逐项确认再迁"偏好）。**注册口径（d66cb3）：顶层 20 目录 − fact-infra-plugin 自身 = 19 候选；排除中文目录 4 项（K11）→ 约 15 个注册候选；mihomo-mcp / reviewer-workflow 等基建目录算不算，M2 预览时由 Q 逐项定**。
+回填脚本（scripts/backfill_registry.py）：扫 `/workspace/projects/` 下全部 fact.db（**递归 maxdepth 3——cb1e30 B3：平面 glob `*/fact.db` 会漏掉 magnetic-coil-sim/multiparticle/fact.db 这类嵌套库**）+ progress.md → 输出预览（建议 category / goals 骨架 / phase 推断）→ Q 逐项确认 → 执行。**脚本只做预览和执行，判断由 Q 完成**（符合"逐项确认再迁"偏好）。**注册口径（d66cb3）：顶层 20 目录 − fact-infra-plugin 自身 = 19 候选；排除中文目录 4 项（K11）→ 约 15 个注册候选；mihomo-mcp / reviewer-workflow 等基建目录算不算，M2 预览时由 Q 逐项定**。
 
 - coil-control：COIL-FLOW/COIL-PRODUCT-01/COIL-TECH-01~04 决策保留，另建 goals（模块①~④ done，⑤⑥ active）；**COIL-FLOW 原决策标 superseded（评审 K10）**——流程已升级为 phase+goals 结构，不再由单条 decision 承载
 - coil-sim：7 tasks 挂到对应 goal（路线 H/A done；C1/COMSOL blocked 归"迭代生成"）；**multiparticle 子项目表达（348e6b 二选一）：取 category=engineering + goals 扁平化，registry 不加 parent_slug 列（保持 registry 最小面）**
