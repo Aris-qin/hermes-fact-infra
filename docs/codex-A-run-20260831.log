@@ -1,0 +1,2452 @@
+Reading additional input from stdin...
+OpenAI Codex v0.151.0
+--------
+workdir: /workspace/projects/fact-infra-plugin
+model: gpt-5.6-terra
+provider: morecode
+approval: never
+sandbox: danger-full-access
+reasoning effort: none
+reasoning summaries: none
+session id: 01a056db-2798-7f22-b9cf-7db790fdcb83
+--------
+user
+You are Codex CLI, writing the **M2 schema + migration** layer for the `fact-infra` plugin.
+
+## Context
+
+This is a multi-agent pipeline:
+- codex (you) → writes code + tests for SCHEMA + MIGRATION only (this prompt)
+- claude (later) → reviews your code; expects P0/P1 list with file:line and minimal-repro
+- Adai (last) → integrates, runs your tests on a tmp tree, and writes real data
+
+**YOU MUST NOT touch any file under /workspace/projects/**. Your work is purely plugin-side (DDL + migration + tests in tmp fixtures). The real 5 active fact.dbs will be migrated by Adai later.
+
+## Repo location
+
+- Source of truth repo: `/workspace/projects/fact-infra-plugin/`
+- Plugin code lives in: `plugin/fact_store.py` (447 lines) + `plugin/__init__.py` (570 lines)
+- Tests live in: `plugin/tests/` (conftest.py + test_fact_store.py + test_m1.py, pytest 19 tests pass)
+- M1 commit: 1021d0c (fact_rebind, registry health-check, P8 P10 fixes)
+- Tag for fallback: `v1.2-plans-final`
+
+## Current state (you may assume)
+
+```python
+# fact_store.py
+SCHEMA_VERSION = 1  # will become 2
+
+def _get_conn(db_path: str) -> sqlite3.Connection:
+    # Already has: os.path.exists + 0-byte reject (P8 fix)
+    # Already: WAL mode, timeout=30 (busy_timeout)
+    # Already: thread-local conn cache
+
+# _migrate() — has one `except sqlite3.Error: pass` at lines 213-221
+# _central_migrate() — has one `except sqlite3.Error: pass` at lines 247-261
+# Both are P0 to remove per D2.
+
+# _PROJECT_TABLES = {"meta", "tasks", "decisions", "issues", "experiments"}
+# _CENTRAL_TABLES = {"journals", "project_registry"}
+# project_registry columns: slug, db_path, name, status, summary, target_journal, last_activity_at, updated_at
+# status default 'active' (CHECK constraint NOT present — string enum)
+```
+
+**Verified by Q 2026-08-31:**
+- All 5 real fact.dbs: `meta.schema_version='1'`, `PRAGMA user_version=0`, `experiments.updated_at` already present (R4 defensive step still in ladder, but most existing dbs skip it)
+- Central fact-index.db: no `meta` table, `user_version=0`, journals(0) + project_registry(5 rows)
+- One zombie 0-byte fact.db already cleaned up (magnetic-coil-sim/fact.db)
+- multiparticle-sim registry row already rebound to /workspace/projects/magnetic-coil-sim/multiparticle/fact.db
+
+## What you MUST implement (tech-plan-v2-20260831.md)
+
+Read `/workspace/projects/fact-infra-plugin/docs/tech-plan-v2-20260831.md` §3 and §4 first. Spec is locked. Here is the summary:
+
+### §3 Schema v2 DDL
+
+**Project DB new tables:**
+- `goals` (id, title, done_criteria nullable, status CHECK active/done/abandoned, parent_goal_id, phase, origin CHECK normal/backfilled, position, created_at, completed_at) + idx_goals_status + idx_goals_parent
+- `events` (id, goal_id nullable, phase nullable, text NOT NULL, refs JSON, created_at, updated_at) + idx_events_goal + idx_events_created
+
+**Project DB ALTER existing tables:**
+- `tasks       ADD COLUMN goal_id INTEGER`
+- `issues      ADD COLUMN goal_id INTEGER`
+- `experiments ADD COLUMN goal_id INTEGER`
+
+**Central DB ALTER:**
+- `project_registry ADD COLUMN category TEXT` (concept: project_type per K2)
+- `project_registry ADD COLUMN archived_at TEXT` (fact_archive v2 uses this)
+
+**`PHASE_TEMPLATES` constant (7 types):**
+
+```python
+PHASE_TEMPLATES = {
+    "engineering": ["建档","git","产品设计","技术方案","迭代生成","验证"],
+    "paper":       ["选题","检索","大纲","初稿","投稿","修回","发表"],
+    "review":      ["选题","检索","综合大纲","撰写","定稿"],
+    "revision":    ["意见分析","补实验","写作","提交"],
+    "grant":       ["方向确定","本子撰写","形式审查","函评","会评","提交"],
+    "patent":      ["交底","撰写","提交","答复"],
+    "clinical":    ["建档","方案","迭代生成","验证"],
+    "infra":       ["建档","方案","迭代生成","验证"],
+}
+```
+
+### §4 Migration mechanism
+
+- D1 schema anchor: **PRAGMA user_version** is the single source of truth
+  - Convergence: on opening a v1 db, one-time read `meta.schema_version` → set `PRAGMA user_version` to that value (then freeze meta key, user_version is read-only after)
+- D2 transaction: **single transaction** `BEGIN IMMEDIATE -> all DDL -> write user_version -> COMMIT`; on any `sqlite3.Error` -> ROLLBACK + raise
+  - **Delete both `except sqlite3.Error: pass`** in `_migrate()` and `_central_migrate()` (P0)
+- D3 concurrency correction: **keep** `connect(timeout=30)`. Add a comment: "timeout parameter IS busy_timeout (write-conflict wait limit 30s)". Do NOT introduce busy_timeout=5000.
+
+**Trigger point:** `_migrate_v2` MUST be called in `resolve_project_db` after path resolution, before returning. Also called from `init_project_db` (fresh init path: create v2 full schema + uv=2 directly). Central db migration lives in `init_central_db()`.
+
+### §4.4 Migration safety net (cb1e30 B8)
+
+1. **Backup** before v1->v2: `shutil.copy2(db, db + ".pre-v2.bak")` (single file ~40KB, one-time)
+2. **Row-count check** before/after migration on tasks/decisions/issues/experiments; mismatch -> ROLLBACK + raise
+3. **Downgrade safety:** v2 only adds tables/cols. v0.1.0 code opening v2 db will still work — old handlers use dict-key access; new cols/tables ignored.
+
+## Test matrix (§8.1-8.2)
+
+**You MUST add these tests to `plugin/tests/`. Use pytest fixtures from a NEW `conftest_factory.py` or extend the existing conftest.py. Each fixture creates a tmp dir + tmp FACT_INDEX_DB env var.**
+
+### §8.1 conftest fixtures — provide 5 shape factories:
+
+```python
+def make_project(tmp_path, slug, shape) -> str:
+    """Returns project_dir path. Shapes:
+    - 'v1': seed v1 db (meta schema_version='1' + 4 tables + 5 rows in each table) — simulates existing project
+    - 'v2': empty dir, will be filled by init -> v2 schema
+    - 'empty': just a dir, no fact.db (for resolve testing)
+    - 'legacy-exp': v1 db missing experiments.updated_at (tests step 1->1.1)
+    - 'zero-bytes': 0-byte fact.db (already cleaned in M1 but test rejects)
+    """
+```
+
+Plus `monkeypatch.setenv("FACT_INDEX_DB", str(tmp_path / "fact-index.db"))` in a session fixture.
+
+### §8.2 Tests to implement (8 minimum, target >=16 in full M2 — you do these 8 + leave placeholders for the 8 tool-layer ones which a later codex prompt handles):
+
+| # | Scenario | Assertion |
+|---|---|---|
+| T1 | Fresh `init_project_db` (no project_type yet — that's M3; you only test v2 schema) | uv=2; goals/events/索引 exist; meta has slug + schema_version; 中央索引未碰 |
+| T2 | v1 db opened via `resolve_project_db` | Auto-migrated; uv=2; 4-table row counts match; goals/events empty; `.pre-v2.bak` exists |
+| T3 | legacy-exp db (v1, missing experiments.updated_at) | 1->1.1 step adds the column successfully |
+| T7 | goals CHECK constraint | `INSERT INTO goals(status='xxx')` -> `sqlite3.IntegrityError` |
+| T8 | Concurrent writes | Two separate connections (not thread-local): A holds `BEGIN IMMEDIATE`; B's INSERT must wait then succeed when A commits. No `OperationalError: locked`. (timeout=30 actually means busy_timeout=30000.) |
+| T11 | Migration failure rollback | monkeypatch a `_step_1_1_to_2` to raise; assert: whole transaction rolled back; uv unchanged (still 1); `.pre-v2.bak` exists; subsequent resolve retries cleanly |
+| T15 | Downgrade safety | Create v2 db (fresh init); run `init_project_db` with `_PROJECT_TABLES` only (simulating v1 code); assert: still works, can read tasks/decisions |
+| T16 | Central legacy migration | Write a fact-index.db WITHOUT meta table + WITH project_registry(legacy 5 rows) + uv=0 -> after `init_central_db()`: uv=2, registry rows intact (no loss), journals unique index in place |
+
+## Code style requirements
+
+1. Keep code Python 3.10+ compatible (project uses 3.12.14)
+2. Idempotent migrations: every `_migrate_*` re-runnable on already-migrated db
+3. **PRAGMA user_version is read with the standard pattern**: `uv = conn.execute("PRAGMA user_version").fetchone()[0]`
+4. Setting user_version: `conn.execute(f"PRAGMA user_version = {n}")` (no binding — SQLite doesn't allow parameter binding for PRAGMA)
+5. **Backup must happen BEFORE BEGIN IMMEDIATE** (avoid holding a write lock while doing shutil.copy on a possibly-locked-by-other-process db; though in practice nobody else holds it)
+6. Raise a custom exception class `MigrationError(RuntimeError)` for migration failures
+7. Do NOT remove the `except sqlite3.Error` pattern from `_get_conn` line 178-181 — those are P8 fix guards, KEEP them
+
+## Output format
+
+When done, reply with:
+1. Brief summary of changes (file + line count delta)
+2. Test results: `pytest -v` showing your 8 tests pass + the existing 19 still pass
+3. List of any spec ambiguities you hit (be specific — if §3 DDL says one thing but §8.2 test expects another, flag it)
+
+## Hard constraints
+
+- **DO NOT modify `__init__.py`** — that has handlers and tool layer; a later codex prompt handles tool layer
+- **DO NOT modify `tests/test_m1.py`** — those tests must keep passing
+- **DO NOT touch /workspace/projects/*** — your work is plugin-side only
+- **DO NOT push to git** — Adai handles tag/commit
+- **DO NOT deploy** — Adai handles rsync to ~/.hermes/plugins/fact-infra/
+
+Begin.
+codex
+I’m reading the locked schema and the existing migration/test code first, then I’ll implement the v2 DDL and migration path strictly in `fact_store.py` plus plugin tests. I’ll preserve `__init__.py` and `test_m1.py`, and verify the full suite afterward.
+exec
+/bin/bash -lc "sed -n '1,260p' plugin/tests/conftest.py && sed -n '1,320p' plugin/tests/test_fact_store.py && sed -n '1,260p' plugin/tests/test_m1.py" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+import os
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture
+def fact_index_db(monkeypatch, tmp_path):
+    path = tmp_path / "index" / "fact-index.db"
+    monkeypatch.setenv("FACT_INDEX_DB", str(path))
+    monkeypatch.setenv("FACT_PROJECTS_ROOT", str(tmp_path))
+    return path
+
+
+@pytest.fixture
+def project_factory(tmp_path):
+    def make(slug="test-project", *, with_db=True):
+        project_dir = tmp_path / slug
+        project_dir.mkdir()
+        if with_db:
+            db_path = project_dir / "fact.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE marker (id INTEGER)")
+            conn.commit()
+            conn.close()
+        return project_dir
+    return make
+"""Tests for fact_store.py - SQLite storage layer."""
+
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+import sys
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from fact_store import (
+    central_db_path,
+    project_db_path,
+    init_project_db,
+    init_central_db,
+    ensure_project,
+    resolve_project_db,
+    status_of,
+    touch_activity,
+    validate_project_dir,
+    upsert_journal,
+    query_journals,
+    _rows,
+    _exec,
+    now_iso,
+)
+
+
+class TestFactStore(unittest.TestCase):
+    """Test the fact_store SQLite layer."""
+
+    def setUp(self):
+        """Create temp directories for testing."""
+        self.temp_dir = tempfile.mkdtemp(prefix="fact_test_")
+        self.project_dir = Path(self.temp_dir) / "test_project"
+        self.project_dir.mkdir()
+        # 隔离中央库：测试专用路径，绝不碰真实 ~/.hermes/fact-index.db
+        self._old_fact_index = os.environ.get("FACT_INDEX_DB")
+        self._test_index_db = str(Path(self.temp_dir) / "index" / "fact-index.db")
+        os.environ["FACT_INDEX_DB"] = self._test_index_db
+
+    def tearDown(self):
+        """Clean up temp files."""
+        import shutil
+        if self._old_fact_index is None:
+            os.environ.pop("FACT_INDEX_DB", None)
+        else:
+            os.environ["FACT_INDEX_DB"] = self._old_fact_index
+        if os.path.exists(self.temp_dir):
+            shutil.rmtree(self.temp_dir)
+
+    def test_project_db_path(self):
+        """Test project_db_path returns correct path."""
+        result = project_db_path(str(self.project_dir))
+        expected = str(self.project_dir / "fact.db")
+        self.assertEqual(result, expected)
+
+    def test_init_project_db(self):
+        """Test initializing project database."""
+        slug = "test-project"
+        db_path = init_project_db(str(self.project_dir), slug)
+
+        # Check file was created
+        self.assertTrue(Path(db_path).exists())
+
+        # Check tables exist
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        )
+        tables = [row[0] for row in cursor.fetchall()]
+        conn.close()
+
+        expected_tables = ["decisions", "experiments", "issues", "meta", "tasks"]
+        # sqlite 自动生成的 sqlite_sequence 表不属于业务表，忽略
+        self.assertEqual(
+            sorted(t for t in tables if t != "sqlite_sequence"),
+            expected_tables,
+        )
+
+    def test_init_central_db(self):
+        """Test initializing central database."""
+        db_path = init_central_db()
+        self.assertTrue(Path(db_path).exists())
+
+        # Check tables exist
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        )
+        tables = [row[0] for row in cursor.fetchall()]
+        conn.close()
+
+        self.assertIn("journals", tables)
+        self.assertIn("project_registry", tables)
+
+    def test_ensure_project(self):
+        """Test ensure_project creates and registers project."""
+        slug = "test-proj"
+        name = "Test Project"
+        db_path = ensure_project(str(self.project_dir), slug, name)
+
+        # Check project db exists
+        self.assertTrue(Path(db_path).exists())
+
+        # Check registration in central index
+        idx = central_db_path()
+        rows = _rows(idx, "SELECT * FROM project_registry WHERE slug=?", (slug,))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], name)
+        self.assertEqual(rows[0]["db_path"], db_path)
+
+    def test_resolve_project_db_by_path(self):
+        """Test resolving project by directory path."""
+        slug = "resolve-test"
+        db_path = ensure_project(str(self.project_dir), slug)
+
+        # Resolve by path
+        resolved = resolve_project_db(str(self.project_dir))
+        self.assertEqual(resolved, db_path)
+
+    def test_resolve_project_db_by_slug(self):
+        """Test resolving project by slug."""
+        slug = "slug-test"
+        db_path = ensure_project(str(self.project_dir), slug)
+
+        # Resolve by slug
+        resolved = resolve_project_db(slug)
+        self.assertEqual(resolved, db_path)
+
+    def test_resolve_project_db_not_found(self):
+        """Test resolving non-existent project returns None."""
+        result = resolve_project_db("nonexistent-slug-xyz")
+        self.assertIsNone(result)
+
+    def test_status_of(self):
+        """Test status_of returns correct structure."""
+        db_path = init_project_db(str(self.project_dir), "status-test")
+
+        # Insert some test data
+        _exec(db_path, "INSERT INTO tasks(title, status) VALUES(?,?)", ("Test task", "todo"))
+        _exec(db_path, "INSERT INTO decisions(title) VALUES(?)", ("Test decision",))
+
+        status = status_of(db_path)
+
+        # Check structure
+        self.assertIn("tasks", status)
+        self.assertIn("decisions", status)
+        self.assertIn("issues", status)
+        self.assertIn("experiments", status)
+        self.assertIn("recent_tasks", status)
+
+        # Check counts
+        self.assertEqual(status["tasks"], 1)
+        self.assertEqual(status["decisions"], 1)
+        self.assertEqual(status["issues"], 0)
+
+    def test_validate_project_dir(self):
+        """Test validate_project_dir checks directory existence."""
+        # Valid directory
+        db_path, err = validate_project_dir(str(self.project_dir))
+        self.assertIsNone(err)
+        self.assertEqual(db_path, str(self.project_dir / "fact.db"))
+
+        # Non-existent directory
+        db_path, err = validate_project_dir("/nonexistent/dir/xyz")
+        self.assertIsNotNone(err)
+        self.assertIsNone(db_path)
+        self.assertIn("不存在", err)
+
+    def test_upsert_journal(self):
+        """Test upserting journal records."""
+        init_central_db()
+
+        # 幂等：清掉前序运行残留，避免真实中央库累积
+        idx = central_db_path()
+        _exec(idx, "DELETE FROM journals WHERE name='Test Journal'")
+
+        data = {
+            "name": "Test Journal",
+            "publisher": "Test Publisher",
+            "abbrev": "TJ",
+            "issn": "1234-5678",
+            "if_value": "5.5",
+            "jcr_quartile": "Q1",
+        }
+
+        jid = upsert_journal(data)
+        self.assertIsNotNone(jid)
+        self.assertNotEqual(jid, "?")
+
+        # Query back
+        idx = central_db_path()
+        rows = _rows(idx, "SELECT * FROM journals WHERE name=?", ("Test Journal",))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["publisher"], "Test Publisher")
+        self.assertEqual(rows[0]["if_value"], "5.5")
+
+    def test_query_journals(self):
+        """Test querying journals with filters."""
+        init_central_db()
+
+        # Insert test data
+        upsert_journal({"name": "Journal A", "jcr_quartile": "Q1"})
+        upsert_journal({"name": "Journal B", "jcr_quartile": "Q2"})
+        upsert_journal({"name": "Another One", "jcr_quartile": "Q1"})
+
+        # Query by quartile
+        results = query_journals({"jcr_quartile": "Q1"}, limit=10)
+        self.assertEqual(len(results), 2)
+
+        # Query by name
+        results = query_journals({"name": "Journal"}, limit=10)
+        self.assertEqual(len(results), 2)
+
+    def test_touch_activity(self):
+        """Test touch_activity updates last_activity_at."""
+        slug = "activity-test"
+        db_path = ensure_project(str(self.project_dir), slug)
+
+        # Touch activity
+        touch_activity(db_path)
+
+        # Check timestamp was updated
+        idx = central_db_path()
+        rows = _rows(idx, "SELECT last_activity_at FROM project_registry WHERE slug=?", (slug,))
+        self.assertEqual(len(rows), 1)
+        self.assertIsNotNone(rows[0]["last_activity_at"])
+
+    def test_now_iso(self):
+        """Test now_iso returns valid ISO timestamp."""
+        result = now_iso()
+        self.assertIsInstance(result, str)
+        self.assertIn("T", result)
+        self.assertTrue(result.endswith("Z"))
+
+    def test_experiments_has_updated_at(self):
+        """Test that experiments table has updated_at column."""
+        db_path = init_project_db(str(self.project_dir), "exp-test")
+
+        # Check column exists
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(experiments)")
+        columns = [row[1] for row in cursor.fetchall()]
+        conn.close()
+
+        self.assertIn("updated_at", columns)
+
+
+if __name__ == "__main__":
+    unittest.main()
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from plugin import _h_fact_index, _h_fact_rebind, _h_fact_status
+from plugin import fact_store as fs
+
+
+def test_t4_directory_without_db_returns_none_without_creating_file(tmp_path, fact_index_db):
+    project = tmp_path / "empty"
+    project.mkdir()
+    assert fs.resolve_project_db(str(project)) is None
+    assert not (project / "fact.db").exists()
+    payload = json.loads(_h_fact_status({"project": str(project)}))
+    assert "目录存在但无 fact.db" in payload["error"]
+    # P8 治本核心断言：handler 报错后也不得静默建库
+    assert not (project / "fact.db").exists(), "fact_status 不应创建 fact.db"
+
+
+def test_t8_concurrent_write_waits_for_lock(tmp_path, fact_index_db):
+    """双连接写冲突：B 在 timeout=30 的 busy_timeout 保护下等待 A 释放后成功（R3 修正案）。"""
+    import threading
+    import time
+
+    project = tmp_path / "concurrent"
+    project.mkdir()
+    db = project / "fact.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
+    conn.close()
+
+    conn_a = sqlite3.connect(str(db), timeout=3)
+    conn_a.execute("BEGIN IMMEDIATE")  # A 持写锁
+    result = {}
+
+    def writer_b():
+        b = sqlite3.connect(str(db), timeout=3)
+        t0 = time.time()
+        try:
+            b.execute("INSERT INTO meta(key, value) VALUES('b', '1')")
+            b.commit()
+            result["b"] = f"ok after {time.time() - t0:.2f}s"
+        except sqlite3.OperationalError as exc:
+            result["b"] = f"error: {exc}"
+        finally:
+            b.close()
+
+    t = threading.Thread(target=writer_b)
+    t.start()
+    time.sleep(0.5)  # 确保 B 已进入锁等待
+    conn_a.commit()  # A 释放锁
+    t.join(timeout=5)
+    conn_a.close()
+    assert result["b"].startswith("ok"), f"B 应等待 A 释放后写入成功，实际: {result['b']}"
+
+
+def test_t5_zero_byte_db_is_rejected(tmp_path, fact_index_db):
+    db = tmp_path / "fact.db"
+    db.touch()
+    try:
+        fs._get_conn(str(db))
+    except ValueError as exc:
+        assert "0 字节" in str(exc)
+    else:
+        raise AssertionError("zero-byte DB was accepted")
+
+
+def test_t12_index_marks_missing_path(tmp_path, fact_index_db):
+    fs.init_central_db()
+    fs._exec(str(fact_index_db),
+             "INSERT INTO project_registry(slug, db_path, status) VALUES(?,?,?)",
+             ("lost", str(tmp_path / "missing" / "fact.db"), "active"))
+    payload = json.loads(_h_fact_index({}))
+    row = next(r for r in payload["projects"] if r["slug"] == "lost")
+    assert row["path_ok"] is False
+    assert "fact_rebind" in row["提示"]
+
+
+def test_t13_rebind_repairs_dead_path(tmp_path, fact_index_db):
+    fs.init_central_db()
+    root = tmp_path / "project"
+    root.mkdir()
+    actual = root / "nested" / "fact.db"
+    actual.parent.mkdir()
+    conn = sqlite3.connect(actual)
+    conn.execute("CREATE TABLE marker (id INTEGER)")
+    conn.commit()
+    conn.close()
+    fs._exec(str(fact_index_db),
+             "INSERT INTO project_registry(slug, db_path, status) VALUES(?,?,?)",
+             ("project", str(root / "old" / "fact.db"), "active"))
+    payload = json.loads(_h_fact_rebind({"project": "project"}))
+    assert payload["ok"] is True
+    assert payload["after"] == str(actual)
+    assert fs.resolve_project_db("project") == str(actual)
+
+exec
+/bin/bash -lc "sed -n '1,340p' plugin/fact_store.py" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+"""fact-infra: SQLite storage layer for the fact infrastructure plugin.
+
+Layout (per DESIGN.md):
+- Project fact.db:  <project_dir>/fact.db   -- per-project source of truth
+- Central index:    ~/.hermes/fact-index.db -- journals + project registry
+
+Schema v1. Opening an existing DB runs auto-migration hooks (currently only
+schema_version=1, so this is a no-op placeholder for future upgrades).
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCHEMA_VERSION = 1
+
+
+class ArchivedProjectPath(str):
+    """Marker returned when a registry entry points to an archived project."""
+
+# ---------------------------------------------------------------------------
+# Schema DDL
+# ---------------------------------------------------------------------------
+
+_PROJECT_TABLES = {
+    "meta": """
+        CREATE TABLE IF NOT EXISTS meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """,
+    "tasks": """
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            type TEXT DEFAULT 'task',
+            status TEXT DEFAULT 'todo',
+            priority TEXT DEFAULT 'medium',
+            notes TEXT,
+            completed_at TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "decisions": """
+        CREATE TABLE IF NOT EXISTS decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            decision_key TEXT UNIQUE,
+            title TEXT NOT NULL,
+            status TEXT DEFAULT 'active',
+            summary TEXT,
+            rationale TEXT,
+            source_file TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "issues": """
+        CREATE TABLE IF NOT EXISTS issues (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            issue_key TEXT UNIQUE,
+            title TEXT NOT NULL,
+            status TEXT DEFAULT 'open',
+            severity TEXT DEFAULT 'medium',
+            hypothesis TEXT,
+            workaround TEXT,
+            resolved_at TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "experiments": """
+        CREATE TABLE IF NOT EXISTS experiments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            issue_key TEXT,
+            name TEXT NOT NULL,
+            input_config TEXT,
+            expected_result TEXT,
+            actual_result TEXT,
+            verdict TEXT DEFAULT 'pending',
+            run_at TEXT,
+            notes TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+}
+
+_CENTRAL_TABLES = {
+    "journals": """
+        CREATE TABLE IF NOT EXISTS journals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            publisher TEXT, abbrev TEXT, issn TEXT,
+            if_year TEXT, if_value TEXT, jcr_quartile TEXT,
+            abstract_format TEXT, abstract_max_words INTEGER,
+            abstract_required_headers TEXT,
+            imrd_required INTEGER, prisma_abstract_recommended INTEGER,
+            reporting_checklist_required INTEGER,
+            detailed_search_strategies_required INTEGER,
+            word_limit_main INTEGER, word_over_limit_fee INTEGER,
+            registration_recommended TEXT, narrative_review_policy TEXT,
+            manuscript_structure TEXT, title_format_recommendation TEXT,
+            keywords_count_min INTEGER, keywords_count_max INTEGER,
+            mesh_keywords_recommended INTEGER,
+            submission_url TEXT, source_url TEXT,
+            notes TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "project_registry": """
+        CREATE TABLE IF NOT EXISTS project_registry (
+            slug TEXT PRIMARY KEY,
+            db_path TEXT NOT NULL,
+            name TEXT,
+            status TEXT DEFAULT 'active',
+            summary TEXT,
+            target_journal TEXT,
+            last_activity_at TEXT,
+            updated_at TEXT
+        )
+    """,
+}
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+
+def central_db_path() -> str:
+    """The central fact-index lives at the *global* Hermes home (shared across
+    profiles): <real HOME>/.hermes/fact-index.db. Journals and the project
+    registry are profile-independent reference data.
+
+    Resolution order:
+      1. FACT_INDEX_DB env override (tests / special deployments)
+      2. nearest ancestor directory named `.hermes` (works for both the
+         installed layout ~/.hermes/plugins/fact-infra and other layouts)
+      3. fallback: Path.home()/.hermes/fact-index.db
+    """
+    override = os.environ.get("FACT_INDEX_DB")
+    if override:
+        return override
+    plugins_dir = Path(__file__).resolve().parent
+    for anc in plugins_dir.parents:
+        if anc.name == ".hermes":
+            return str(anc / "fact-index.db")
+    return str(Path.home() / ".hermes" / "fact-index.db")
+
+
+def project_db_path(project_dir: str) -> str:
+    return str(Path(project_dir).expanduser() / "fact.db")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Connection helpers
+# ---------------------------------------------------------------------------
+
+_local = threading.local()
+
+
+def _get_conn(db_path: str) -> sqlite3.Connection:
+    """Thread-local connection per db path (plugins can be called concurrently
+    across sessions)."""
+    key = db_path
+    conn = getattr(_local, key, None)
+    if conn is None:
+        if not os.path.exists(db_path):
+            raise FileNotFoundError(f"fact.db 不存在: {db_path}")
+        if os.path.getsize(db_path) == 0:
+            raise ValueError(f"fact.db 是空文件（0 字节），无法读取: {db_path}")
+        # 注意：此处不做任何 mkdir/建库——_get_conn 只打开已存在的库（M1 P8 治本）
+        # timeout 参数即 busy_timeout，写锁冲突等待上限 30s。
+        conn = sqlite3.connect(db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        # Enable WAL mode for better concurrent write safety
+        conn.execute("PRAGMA journal_mode=WAL")
+        setattr(_local, key, conn)
+    return conn
+
+
+def _exec(db_path: str, sql: str, params: tuple = ()) -> None:
+    conn = _get_conn(db_path)
+    conn.execute(sql, params)
+    conn.commit()
+
+
+def _rows(db_path: str, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
+    cur = _get_conn(db_path).execute(sql, params)
+    return [dict(r) for r in cur.fetchall()]
+
+
+# ---------------------------------------------------------------------------
+# Init / schema
+# ---------------------------------------------------------------------------
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Idempotent schema migrations for pre-existing project DBs.
+
+    v1 → v1.1: experiments 表补 updated_at（Claude Code 完善后新库自带；
+    存量库 CREATE IF NOT EXISTS 不会加列，这里显式补）。"""
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()]
+        if "updated_at" not in cols:
+            conn.execute(
+                "ALTER TABLE experiments ADD COLUMN updated_at TEXT DEFAULT (datetime('now'))"
+            )
+            conn.commit()
+    except sqlite3.Error:
+        pass  # 表不存在等场景不阻塞
+
+
+def init_project_db(project_dir: str, slug: str) -> str:
+    """Create (if missing) the per-project fact.db and return its path."""
+    db_path = project_db_path(project_dir)
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        for ddl in _PROJECT_TABLES.values():
+            conn.execute(ddl)
+        _migrate(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+            ("schema_version", str(SCHEMA_VERSION)),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+            ("slug", slug),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def _central_migrate(conn: sqlite3.Connection) -> None:
+    """Idempotent central index migrations.
+
+    journals.name 唯一约束（upsert 前提）：清理历史重复行 + 建唯一索引
+    （存量表没有 UNIQUE 列定义）。"""
+    try:
+        # 去重：每个 name 保留最早一行
+        conn.execute(
+            "DELETE FROM journals WHERE id NOT IN "
+            "(SELECT MIN(id) FROM journals GROUP BY name)"
+        )
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+        conn.commit()
+    except sqlite3.Error:
+        pass
+
+
+def init_central_db() -> str:
+    """Create (if missing) the central fact-index.db and return its path."""
+    db_path = central_db_path()
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        for ddl in _CENTRAL_TABLES.values():
+            conn.execute(ddl)
+        _central_migrate(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def ensure_project(project_dir: str, slug: str, name: str = "") -> str:
+    """Idempotent project init + registry upsert. Returns db path."""
+    db_path = init_project_db(project_dir, slug)
+    init_central_db()
+    _exec(
+        central_db_path(),
+        """INSERT INTO project_registry(slug, db_path, name, updated_at)
+           VALUES(?,?,?,?)
+           ON CONFLICT(slug) DO UPDATE SET db_path=excluded.db_path,
+                                            name=excluded.name,
+                                            updated_at=excluded.updated_at""",
+        (slug, db_path, name or slug, now_iso()),
+    )
+    return db_path
+
+
+# ---------------------------------------------------------------------------
+# Project resolution
+# ---------------------------------------------------------------------------
+
+
+def resolve_project_db(project: str, cwd: str = "") -> Optional[str]:
+    """Resolve a `project` argument to a fact.db path.
+
+    Accepts, in order:
+      1. a directory path (…/<slug>/…) that exists / has fact.db
+      2. a slug registered in the central index
+      3. cwd if it already contains a fact.db
+    Returns None when unresolvable.
+    """
+    cand = project.strip() if project else ""
+    def _with_archive_status(path: str) -> str:
+        idx_path = central_db_path()
+        if os.path.exists(idx_path):
+            rows = _rows(idx_path, "SELECT status FROM project_registry WHERE db_path=?", (path,))
+            if rows and rows[0].get("status") == "archived":
+                return ArchivedProjectPath(path)
+        return path
+    if not cand:
+        if cwd and (Path(cwd) / "fact.db").exists():
+            return _with_archive_status(str(Path(cwd) / "fact.db"))
+        return None
+    p = Path(cand).expanduser()
+    if (p / "fact.db").exists():
+        return _with_archive_status(str(p / "fact.db"))
+    idx = central_db_path()
+    if os.path.exists(idx):
+        rows = _rows(idx, "SELECT db_path, status FROM project_registry WHERE slug=?", (cand,))
+        if rows and os.path.exists(rows[0]["db_path"]):
+            path = rows[0]["db_path"]
+            if rows[0].get("status") == "archived":
+                return ArchivedProjectPath(path)
+            return path
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+
+def status_of(db_path: str) -> Dict[str, Any]:
+
+exec
+/bin/bash -lc "sed -n '1,240p' docs/tech-plan-v2-20260831.md" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+# fact-infra v2 技术方案（2026-08-31）
+
+> 上游：`docs/product-plan-v2-20260830.md`（产品方案 v1.2 定稿；历史锚点 tag `v1.1-product-final`，本稿锚点 tag `v1.2-plans-final`）。
+> 本文档是 v0.1.0 → v0.2.0 的实现级规格：DDL、迁移机制、工具参数/返回/错误、测试矩阵、部署回退。
+> 状态：**已敲定（2026-08-31，与产品方案 v1.2 同步定稿；代码冻结，开工另行启动）**。里程碑映射见 §10。
+> 决策记录：fact-infra-plugin/fact.db DECISION #3（本文档 §1 五项拍板 + §0 四处实测修正）+ DECISION #4（敲定轮四项，见 §1 补表）。
+
+## 0. 对产品方案的 4 处实测修正（2026-08-31 代码级/实验级核实）
+
+技术方案以实测为准，以下 4 处修正产品方案的表述或前提。**不改变 M1-M3 的交付范围**（除注明）。
+
+| # | 产品方案原表述 | 实测事实 | 证据 | 影响 |
+|---|---|---|---|---|
+| R1 | P2：registry 4 条 vs 实库 5 个 fact.db | registry 现为 **5 行**（aztc-carbpolym-revision 已注册，8-26 起）；实库 **6 个** = 5 真实库 + 1 个 0 字节僵尸库（magnetic-coil-sim/fact.db） | 2026-08-31 逐库实测 + registry 全表读取 | M2 回填候选数刷新；P1（multiparticle-sim 死路径）不变 |
+| R2 | M1：FACT_INDEX_DB override"现无此机制，属 M1 治本范围" | **已存在**：`central_db_path()` 第一优先级读 `os.environ["FACT_INDEX_DB"]`（fact_store.py:143-145，docstring L138 明示） | 源码实读 | M1 测试基建直接可用，治本清单里删掉"补此机制"一项 |
+| R3 | D3 前提：busy_timeout 未设置，遇锁立即失败 | `sqlite3.connect(db_path, timeout=30)`（fact_store.py:175）——Python 的 timeout 参数**就是** busy_timeout。实验：A 连接 BEGIN IMMEDIATE 持锁，B 连接 timeout=3 → 等满 3.0s 才报 locked，`PRAGMA busy_timeout` 读回 3000 | 实验脚本（tmpfs 隔离库，2026-08-31） | **D3 落地方式修正**：不设 busy_timeout=5000（那是把 30s 等待降级为 5s）；改为"保留 timeout=30 + 源码注释说明 + 并发写回归测试"。D3 的目的（并发注册不炸）已由现有代码满足 |
+| R4 | 迁移阶梯 v1→v1.1 补 experiments.updated_at | 全部 5 个存量库该列**已存在**（逐库 PRAGMA table_info 核实） | 2026-08-31 实测 | 阶梯保留 1→1.1 步骤作防御（万一有未知旧库），但已知 5 库实际直达 1→2 |
+
+另：归档根本文按 Q 2026-08-31 拍板执行 **`已完成归档/` 唯一根**（覆盖产品方案 §5 中"定 `_archive/` 为唯一根"的建议），见 §1 与 §7。
+
+## 1. 已拍板决策（Q，2026-08-31）
+
+| 决策 | 取值 | 对实现的影响 |
+|---|---|---|
+| D1 schema 版本锚点 | **A. `PRAGMA user_version`** | 迁移判定的唯一真源；打开存量库时一次性把 meta.schema_version 收敛进 user_version（§4.1） |
+| D2 迁移事务边界 | **A. 单事务**：BEGIN IMMEDIATE → 全部 DDL → 写 user_version → COMMIT；任一步失败整体 ROLLBACK 并向上抛 | `_migrate_v2` 结构（§4.2-4.3）；现有两处 `except sqlite3.Error: pass` 全部移除（d66cb3） |
+| D3 并发加固 | **修正案**（R3）：保留 `connect(timeout=30)`，注释+测试固化，不引入 busy_timeout=5000 | §5.2 |
+| 归档根 | **`已完成归档/` 唯一根**（Q："_archive 是临时站会混乱"） | fact_archive 输出建议路径、backfill 扫描跳过区、fact_index 归档路径提示（§6/§7）；`_archive/` 旧区内容后续 mv 并入，属目录整理不属本插件代码 |
+| stale 阈值 | **14 天**（可配，§6 fact_status） | fact_status / fact_index 年龄提示（§6），plugin.yaml `stale_days: 14` + 项目 meta `stale_days` 可覆盖 |
+
+敲定轮补表（Q 2026-08-31 第二批拍板，与产品 v1.2 同步）：
+
+| 决策 | 取值 | 对实现的影响 |
+|---|---|---|
+| done_criteria 强制层级 | **维持 K7**：工具层 _need 必填 + 回填豁免（origin='backfilled'）；否决 schema NOT NULL | §3.1 goals.done_criteria 保持可空列；§6.1 错误规格不变 |
+| progress.md 漂移残余风险 | **接受**：约定式同步 + resume 提示兜底，失效模式明文化 | 无新机制；不引入 daemon/钩子（维持共识） |
+| 基建目录注册 | **M2 回填预览时 Q 逐项定** | §7 预览输出须包含 mihomo-mcp / reviewer-workflow 等候选行（不预设排除） |
+| 方案敲定 | 两份文档 tag 存档，代码冻结 | 开工另说；§10 里程碑计划保留不动 |
+
+## 2. 环境硬事实（2026-08-31 探测，测试矩阵与部署的边界条件）
+
+| # | 事实 | 出处 |
+|---|---|---|
+| 1 | Python 3.12.14 / SQLite 3.53.0；json1 可用；`PRAGMA user_version` 可读写且**事务内可回滚**（头页写入） | 实测 probe 脚本 |
+| 2 | WAL 已开（每次 `_get_conn` 建连接时执行） | fact_store.py:178 |
+| 3 | `connect(timeout=30)` 即 busy_timeout=30000ms（R3 实验） | fact_store.py:175 |
+| 4 | FACT_INDEX_DB env override 已存在 | fact_store.py:143-145 |
+| 5 | 存量 5 真实库全部 `meta.schema_version='1'`、`user_version=0`、experiments.updated_at 在位 | 2026-08-31 逐库实测 |
+| 6 | 僵尸库：`/workspace/projects/magnetic-coil-sim/fact.db` 0 字节、无表 | 实测 |
+| 7 | 中央库 `~/.hermes/fact-index.db`：journals(0) + project_registry(5 行)；**无 meta 表**、user_version=0 | 实测 |
+| 8 | registry 列序：slug, db_path, name, status, summary, target_journal, last_activity_at, updated_at | 实测 |
+| 9 | 归档区双区并存：`_archive/`（8+ 分组目录）+ `已完成归档/`（10 目录）；两区均无 fact.db | ls 实测 |
+| 10 | 仓库结构：`/workspace/projects/fact-infra-plugin/plugin/`（`__init__.py` 510 行 + `fact_store.py` 429 行 + `tests/` + `plugin.yaml`）；安装副本 `~/.hermes/plugins/fact-infra/` | ls 实测 |
+
+## 3. Schema v2 完整 DDL
+
+### 3.1 项目库新增表
+
+```sql
+-- goals：两层封顶（goal → subgoal），done_criteria 工具层必填（K7）、回填豁免（origin='backfilled'）
+CREATE TABLE IF NOT EXISTS goals (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    title          TEXT NOT NULL,
+    done_criteria  TEXT,              -- 工具层必填（_need），回填路径允许 NULL；status→done 且为空时警告不拦截（cb1e30 B6）
+    status         TEXT NOT NULL DEFAULT 'active'
+                   CHECK (status IN ('active','done','abandoned')),
+    parent_goal_id INTEGER,           -- 应用层弱关联（K4：SQLite 外键默认 OFF，不建 FK 约束，删父不级联）
+    phase          TEXT,              -- 归属记录（goal 属于哪个阶段的产物），NULL=项目级目标（a40801）；不是当前指针
+    origin         TEXT NOT NULL DEFAULT 'normal'
+                   CHECK (origin IN ('normal','backfilled')),
+    position       INTEGER,           -- 同 parent 下排序，缺省 = max+1
+    created_at     TEXT DEFAULT (datetime('now')),
+    completed_at   TEXT               -- status→done/abandoned 时写
+);
+CREATE INDEX IF NOT EXISTS idx_goals_status   ON goals(status);
+CREATE INDEX IF NOT EXISTS idx_goals_parent   ON goals(parent_goal_id);
+
+-- events：进展日志（"走到哪了"），与 decisions（"为什么这么定"）区分
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id    INTEGER,               -- 弱关联，可空
+    phase      TEXT,                  -- 事件发生时的 current_phase 快照，可空
+    text       TEXT NOT NULL,
+    refs       TEXT,                  -- JSON 数组：[{"type":"file|decision_key|issue_key|task_id","value":...}]
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_events_goal    ON events(goal_id);
+CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+```
+
+CHECK 约束是**库级兜底**（D1 讨论时的既定项）：工具层白名单之外，直接 SQL 写坏枚举会被 SQLite 拒绝。
+
+### 3.2 项目库既有表加列（可空，存量不动）
+
+```sql
+ALTER TABLE tasks       ADD COLUMN goal_id INTEGER;
+ALTER TABLE issues      ADD COLUMN goal_id INTEGER;
+ALTER TABLE experiments ADD COLUMN goal_id INTEGER;
+```
+
+### 3.3 中央库加列
+
+```sql
+ALTER TABLE project_registry ADD COLUMN category TEXT;      -- 概念名 project_type（K2 术语统一）
+ALTER TABLE project_registry ADD COLUMN archived_at TEXT;   -- fact_archive v2 写入
+```
+
+### 3.4 项目 meta 键位约定
+
+| key | 写入者 | 语义 |
+|---|---|---|
+| `schema_version` | 迁移收敛时最后一次写（收敛后**只读不写**，真源=user_version；保留该键仅为人类排查） | 历史兼容 |
+| `slug` | fact_init | 现状不变 |
+| `current_phase` | fact_phase_set | **phase 唯一真源（C1）** |
+| `phase_template` | fact_init（K14） | 该 project_type 的 phase 序列 JSON 快照，改模板常量不影响存量 |
+| `stale_days` | 人工/fact_init 可选 | 项目级 stale 阈值覆盖；缺省读 plugin.yaml `stale_days`（默认 14） |
+
+### 3.5 phase 模板常量（7 类型，与产品方案 §2.1 逐字一致）
+
+```python
+PHASE_TEMPLATES = {
+    "engineering": ["建档", "git", "产品设计", "技术方案", "迭代生成", "验证"],
+    "paper":       ["选题", "检索", "大纲", "初稿", "投稿", "修回", "发表"],
+    "review":      ["选题", "检索", "综合大纲", "撰写", "定稿"],
+    "revision":    ["意见分析", "补实验", "写作", "提交"],
+    "grant":       ["方向确定", "本子撰写", "形式审查", "函评", "会评", "提交"],
+    "patent":      ["交底", "撰写", "提交", "答复"],
+    "clinical":    ["建档", "方案", "迭代生成", "验证"],   # infra 同此模板
+    "infra":       ["建档", "方案", "迭代生成", "验证"],
+}
+```
+
+## 4. 版本化迁移机制（M2 核心）
+
+### 4.1 版本锚点与收敛（D1）
+
+```
+打开项目库（_migrate_v2 入口）：
+  uv = PRAGMA user_version
+  if uv == 0:
+      if 项目库有 meta 表且 meta.schema_version 有值:      # 存量 v1 库
+          uv = int(meta.schema_version)                     # 取 1
+          PRAGMA user_version = uv                          # 一次性收敛，此后 meta 键冻结
+      elif 库内无任何用户表:                                 # 全新文件
+          走 init 路径：直接建 v2 全量 schema → user_version=2 → return
+  按 uv 走阶梯（§4.3）
+```
+
+### 4.2 事务边界（D2）
+
+- 项目库迁移：`BEGIN IMMEDIATE` → 全部 DDL/ALTER → 行数校验（§4.4）→ `PRAGMA user_version=N` → COMMIT。
+- 任一步 `sqlite3.Error` → 整体 ROLLBACK → 异常向上抛 → 工具 handler 捕获后返回 `_err("schema 迁移失败: …")`。**不允许任何 except-pass**（d66cb3）：`_migrate()` 与 `_central_migrate()` 现有的两处 `except sqlite3.Error: pass`（fact_store.py:211-212, 251-252）删除。
+- 迁移失败后该库后续所有工具调用持续报同一错误（迁移重试到成功为止）——失败可见、可重试、不静默。
+
+### 4.3 迁移阶梯（实现级伪码，M2 落地转真码）
+
+```python
+SCHEMA_VERSION = 2  # 项目库与中央库各自维护阶梯，常量同名分置
+
+def _migrate_v2_project(conn) -> None:
+    uv = _read_user_version(conn)                      # PRAGMA user_version
+    if uv == 0:
+        uv = _converge_meta_version(conn)              # §4.1；全新文件返回特殊值走 init 路径
+        if uv == FRESH: _create_full_v2(conn); _set_uv(conn, 2); return
+    if uv >= 2: return
+    if uv not in (1,): raise RuntimeError(f"未知 schema 版本: {uv}")
+    _backup_before_upgrade(conn)                       # §4.4 安全网
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _step_1_to_1_1(conn)                           # 防御性：experiments.updated_at 补列（R4：已知库全部跳过）
+        _step_1_1_to_2(conn)                           # §3.1 + §3.2 全部 DDL/ALTER
+        _verify_row_counts(conn)                       # §4.4
+        _set_uv(conn, 2)                               # PRAGMA user_version=2（int 插值，无绑定参数）
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        raise
+
+def _migrate_v2_central(conn) -> None:
+    # 中央库无 meta 表（§2 事实 7），直接用 user_version；0 不代表全新（有 project_registry 表即 legacy）
+    uv = _read_user_version(conn)
+    has_registry = "project_registry" in _table_names(conn)
+    if uv >= 2: return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if has_registry and uv == 0:                   # legacy 中央库
+            _step_central_1_to_2(conn)                 # journals 去重+唯一索引（现 _central_migrate 逻辑，去 except-pass）+ §3.3 ALTER
+        elif not has_registry:
+            _create_central_v2(conn)                   # 全新：全量 DDL + 直接 uv=2
+        _set_uv(conn, 2)
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback(); raise
+```
+
+**触发点**：`resolve_project_db` 命中之后、返回之前统一调用（评审 C3：统一迁移入口）——这是存量库拿到新表的**唯一机制**；`init_project_db` 新建路径直接建 v2 全量并置 uv=2。中央库迁移挂在 `init_central_db()` 内（所有中央库读写都过它）。
+
+### 4.4 迁移安全网（cb1e30 B8）
+
+1. **备份**：uv=1 → 2 执行前 `shutil.copy2(db, db + ".pre-v2.bak")`（单文件 ~40KB，一次性）。
+2. **行数校验**：迁移前记录 tasks/decisions/issues/experiments 四表行数，迁移后重读比对，不一致即 ROLLBACK + 抛出（ALTER ADD COLUMN 理论不丢行，此为纵深防御）。
+3. **降级安全**：v2 只加表/加列。v0.1.0 旧代码打开 v2 库：`SELECT *` 会带出新列但旧 handler 按 dict 键取值不读新键 → 旧代码照常工作。回退程序（§9）因此不需要库回滚。
+
+## 5. resolve 与并发（M1 核心）
+
+### 5.1 resolve_project_db v2 行为表
+
+现三分支（fact_store.py:291-315）改造为：
+
+| 输入命中 | v1 行为 | v2 行为 |
+|---|---|---|
+| 目录/其祖先含 fact.db | 返回路径 | 返回路径 → `_migrate_v2` → 返回 |
+| registry slug 命中且文件存在 | 返回路径 | 返回路径 → `_migrate_v2` → 返回；**registry 行 status='archived' 时返回特殊标记**，handler 输出 `_err("项目已归档，路径 X（用 fact_rebind activate=true 恢复）")`（348e6b 封存只读） |
+| registry slug 命中但文件不存在 | 落空 | 落空 → 返回 None + handler 报错并提示 `fact_rebind`（P1 场景的出口） |
+| **目录存在但无 fact.db（第 3 兜底，:313-314）** | **返回 `<dir>/fact.db` → connect 静默建 0 字节库（P8 根因）** | **删除该兜底**：返回 None。handler 报错"目录存在但无 fact.db，先 fact_init"。`_get_conn` 写路径同时加存在校验（双保险，评审 C2） |
+| cwd 含 fact.db | 返回 | 同上迁移+归档检查 |
+
+### 5.2 并发（D3 修正案）
+
+- 保留 `connect(db_path, timeout=30)`；在 `_get_conn` 加一行注释：**timeout 参数即 busy_timeout，写锁冲突等待上限 30s（R3 实验依据）**。
+- 新增回归测试：两个独立连接（非 thread-local），A `BEGIN IMMEDIATE` 后 B 写入 → B 阻塞至 A 释放后成功，不抛 locked。
+- WAL 文件增长观察沿用产品方案 §5（gateway 长驻进程），不新增机制。
+
+## 6. 工具规格（5 新 + 5 改；14 → 19 工具）
+
+通用约定：所有 handler 先 `_resolve`（v2 语义含迁移+归档检查）；`_need` 模式必填校验；错误一律 `_err` 中文可读信息 + 结构化字段；写型工具成功后 `touch_activity`。里程碑归属标注在工具名后。
+
+### 6.1 fact_goal_add（新，M2）
+
+| 项 | 规格 |
+|---|---|
+| 参数 | `project*`, `title*`, `done_criteria*`, `parent_goal_id?`, `phase?`, `position?` |
+| 校验 | parent_goal_id 不存在 → err；phase 不在 meta.phase_template 且非 NULL → **警告字段放行**（K3 同源）；position 缺省 = 同 parent 下 max+1 |
+| 写入 | INSERT goals(origin='normal', status='active')；自动记 events(text="goal 创建: <title>", goal_id, phase, refs=[{type:"task_id"?}]) 无——refs 不适用则空 |
+| 返回 | goal_id, title, done_criteria, phase, position |
+| 错误 | 缺 done_criteria → `缺少必填参数: done_criteria`（K7 工具层强制；回填豁免走 origin='backfilled' 的脚本/工具路径） |
+
+### 6.2 fact_goal_update（新，M2）
+
+
+exec
+/bin/bash -lc "sed -n '360,520p' plugin/fact_store.py" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+        return []
+    order_col = "updated_at" if table != "experiments" else "updated_at"
+    try:
+        return _rows(db_path, f"SELECT * FROM {table} ORDER BY {order_col} DESC LIMIT ?", (limit,))
+    except sqlite3.Error:
+        return []
+
+
+def touch_activity(db_path: str) -> None:
+    idx = central_db_path()
+    if not os.path.exists(idx):
+        return
+    rows = _rows(idx, "SELECT slug FROM project_registry WHERE db_path=?", (db_path,))
+    if rows:
+        _exec(idx, "UPDATE project_registry SET last_activity_at=? WHERE slug=?",
+              (now_iso(), rows[0]["slug"]))
+
+
+def validate_project_dir(project_dir: str) -> Tuple[Optional[str], Optional[str]]:
+    """Ensure the target dir exists and is a directory. Returns (db_path,
+    error)."""
+    p = Path(project_dir).expanduser().resolve()
+    if not p.exists():
+        return None, f"目录不存在: {project_dir}"
+    if not p.is_dir():
+        return None, f"不是目录: {project_dir}"
+    return str(p / "fact.db"), None
+
+
+# ---------------------------------------------------------------------------
+# journal helpers (central)
+# ---------------------------------------------------------------------------
+
+_JOURNAL_COLS = [
+    "name", "publisher", "abbrev", "issn", "if_year", "if_value", "jcr_quartile",
+    "abstract_format", "abstract_max_words", "abstract_required_headers",
+    "imrd_required", "prisma_abstract_recommended", "reporting_checklist_required",
+    "detailed_search_strategies_required", "word_limit_main", "word_over_limit_fee",
+    "registration_recommended", "narrative_review_policy", "manuscript_structure",
+    "title_format_recommendation", "keywords_count_min", "keywords_count_max",
+    "mesh_keywords_recommended", "submission_url", "source_url", "notes",
+]
+
+
+def upsert_journal(data: Dict[str, Any]) -> str:
+    """Insert or update a journal record (matched by name). data: subset of
+    _JOURNAL_COLS. Returns the journal id (or '?' on lookup miss)."""
+    db_path = init_central_db()
+    fields = [c for c in _JOURNAL_COLS if c in data]
+    if not fields:
+        raise ValueError("没有可写入的 journals 字段")
+    # name-based insert/update
+    name = data.get("name")
+    if not name:
+        raise ValueError("journals 必须有 name")
+    placeholders = ", ".join("?" for _ in fields)
+    _exec(
+        db_path,
+        f"INSERT OR IGNORE INTO journals({', '.join(fields)}) VALUES({placeholders})",
+        tuple(data[c] for c in fields),
+    )
+    upd_cols = ", ".join(f"{c}=?" for c in fields if c != "name")
+    if upd_cols:
+        _exec(
+            db_path,
+            f"UPDATE journals SET {upd_cols}, updated_at=? WHERE name=?",
+            tuple(data[c] for c in fields if c != "name") + (now_iso(), name),
+        )
+    rows = _rows(db_path, "SELECT id FROM journals WHERE name=?", (name,))
+    return str(rows[0]["id"]) if rows else "?"
+
+
+def query_journals(filters: Dict[str, Any], limit: int = 20) -> List[Dict[str, Any]]:
+    idx = central_db_path()
+    if not os.path.exists(idx):
+        return []
+    where, params = [], []
+    for key in ("name", "abbrev", "publisher", "issn", "jcr_quartile"):
+        val = filters.get(key)
+        if val:
+            where.append(f"{key} LIKE ?")
+            params.append(f"%{val}%")
+    sql = "SELECT * FROM journals"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY name LIMIT ?"
+    params.append(limit)
+    return _rows(idx, sql, tuple(params))
+
+exec
+/bin/bash -lc "sed -n '1,180p' plugin/fact_store.py" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+"""fact-infra: SQLite storage layer for the fact infrastructure plugin.
+
+Layout (per DESIGN.md):
+- Project fact.db:  <project_dir>/fact.db   -- per-project source of truth
+- Central index:    ~/.hermes/fact-index.db -- journals + project registry
+
+Schema v1. Opening an existing DB runs auto-migration hooks (currently only
+schema_version=1, so this is a no-op placeholder for future upgrades).
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCHEMA_VERSION = 1
+
+
+class ArchivedProjectPath(str):
+    """Marker returned when a registry entry points to an archived project."""
+
+# ---------------------------------------------------------------------------
+# Schema DDL
+# ---------------------------------------------------------------------------
+
+_PROJECT_TABLES = {
+    "meta": """
+        CREATE TABLE IF NOT EXISTS meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """,
+    "tasks": """
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            type TEXT DEFAULT 'task',
+            status TEXT DEFAULT 'todo',
+            priority TEXT DEFAULT 'medium',
+            notes TEXT,
+            completed_at TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "decisions": """
+        CREATE TABLE IF NOT EXISTS decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            decision_key TEXT UNIQUE,
+            title TEXT NOT NULL,
+            status TEXT DEFAULT 'active',
+            summary TEXT,
+            rationale TEXT,
+            source_file TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "issues": """
+        CREATE TABLE IF NOT EXISTS issues (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            issue_key TEXT UNIQUE,
+            title TEXT NOT NULL,
+            status TEXT DEFAULT 'open',
+            severity TEXT DEFAULT 'medium',
+            hypothesis TEXT,
+            workaround TEXT,
+            resolved_at TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "experiments": """
+        CREATE TABLE IF NOT EXISTS experiments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            issue_key TEXT,
+            name TEXT NOT NULL,
+            input_config TEXT,
+            expected_result TEXT,
+            actual_result TEXT,
+            verdict TEXT DEFAULT 'pending',
+            run_at TEXT,
+            notes TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+}
+
+_CENTRAL_TABLES = {
+    "journals": """
+        CREATE TABLE IF NOT EXISTS journals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            publisher TEXT, abbrev TEXT, issn TEXT,
+            if_year TEXT, if_value TEXT, jcr_quartile TEXT,
+            abstract_format TEXT, abstract_max_words INTEGER,
+            abstract_required_headers TEXT,
+            imrd_required INTEGER, prisma_abstract_recommended INTEGER,
+            reporting_checklist_required INTEGER,
+            detailed_search_strategies_required INTEGER,
+            word_limit_main INTEGER, word_over_limit_fee INTEGER,
+            registration_recommended TEXT, narrative_review_policy TEXT,
+            manuscript_structure TEXT, title_format_recommendation TEXT,
+            keywords_count_min INTEGER, keywords_count_max INTEGER,
+            mesh_keywords_recommended INTEGER,
+            submission_url TEXT, source_url TEXT,
+            notes TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "project_registry": """
+        CREATE TABLE IF NOT EXISTS project_registry (
+            slug TEXT PRIMARY KEY,
+            db_path TEXT NOT NULL,
+            name TEXT,
+            status TEXT DEFAULT 'active',
+            summary TEXT,
+            target_journal TEXT,
+            last_activity_at TEXT,
+            updated_at TEXT
+        )
+    """,
+}
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+
+def central_db_path() -> str:
+    """The central fact-index lives at the *global* Hermes home (shared across
+    profiles): <real HOME>/.hermes/fact-index.db. Journals and the project
+    registry are profile-independent reference data.
+
+    Resolution order:
+      1. FACT_INDEX_DB env override (tests / special deployments)
+      2. nearest ancestor directory named `.hermes` (works for both the
+         installed layout ~/.hermes/plugins/fact-infra and other layouts)
+      3. fallback: Path.home()/.hermes/fact-index.db
+    """
+    override = os.environ.get("FACT_INDEX_DB")
+    if override:
+        return override
+    plugins_dir = Path(__file__).resolve().parent
+    for anc in plugins_dir.parents:
+        if anc.name == ".hermes":
+            return str(anc / "fact-index.db")
+    return str(Path.home() / ".hermes" / "fact-index.db")
+
+
+def project_db_path(project_dir: str) -> str:
+    return str(Path(project_dir).expanduser() / "fact.db")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Connection helpers
+# ---------------------------------------------------------------------------
+
+_local = threading.local()
+
+
+def _get_conn(db_path: str) -> sqlite3.Connection:
+    """Thread-local connection per db path (plugins can be called concurrently
+    across sessions)."""
+    key = db_path
+    conn = getattr(_local, key, None)
+    if conn is None:
+        if not os.path.exists(db_path):
+            raise FileNotFoundError(f"fact.db 不存在: {db_path}")
+        if os.path.getsize(db_path) == 0:
+
+exec
+/bin/bash -lc 'rg "_migrate|init_project_db|resolve_project_db|project_registry" -n plugin/tests plugin/fact_store.py' in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+plugin/fact_store.py:117:    "project_registry": """
+plugin/fact_store.py:118:        CREATE TABLE IF NOT EXISTS project_registry (
+plugin/fact_store.py:208:def _migrate(conn: sqlite3.Connection) -> None:
+plugin/fact_store.py:224:def init_project_db(project_dir: str, slug: str) -> str:
+plugin/fact_store.py:232:        _migrate(conn)
+plugin/fact_store.py:247:def _central_migrate(conn: sqlite3.Connection) -> None:
+plugin/fact_store.py:272:        _central_migrate(conn)
+plugin/fact_store.py:281:    db_path = init_project_db(project_dir, slug)
+plugin/fact_store.py:285:        """INSERT INTO project_registry(slug, db_path, name, updated_at)
+plugin/fact_store.py:300:def resolve_project_db(project: str, cwd: str = "") -> Optional[str]:
+plugin/fact_store.py:313:            rows = _rows(idx_path, "SELECT status FROM project_registry WHERE db_path=?", (path,))
+plugin/fact_store.py:326:        rows = _rows(idx, "SELECT db_path, status FROM project_registry WHERE slug=?", (cand,))
+plugin/fact_store.py:372:    rows = _rows(idx, "SELECT slug FROM project_registry WHERE db_path=?", (db_path,))
+plugin/fact_store.py:374:        _exec(idx, "UPDATE project_registry SET last_activity_at=? WHERE slug=?",
+plugin/tests/test_m1.py:14:    assert fs.resolve_project_db(str(project)) is None
+plugin/tests/test_m1.py:74:             "INSERT INTO project_registry(slug, db_path, status) VALUES(?,?,?)",
+plugin/tests/test_m1.py:93:             "INSERT INTO project_registry(slug, db_path, status) VALUES(?,?,?)",
+plugin/tests/test_m1.py:98:    assert fs.resolve_project_db("project") == str(actual)
+plugin/tests/test_fact_store.py:15:    init_project_db,
+plugin/tests/test_fact_store.py:18:    resolve_project_db,
+plugin/tests/test_fact_store.py:59:    def test_init_project_db(self):
+plugin/tests/test_fact_store.py:62:        db_path = init_project_db(str(self.project_dir), slug)
+plugin/tests/test_fact_store.py:96:        self.assertIn("project_registry", tables)
+plugin/tests/test_fact_store.py:109:        rows = _rows(idx, "SELECT * FROM project_registry WHERE slug=?", (slug,))
+plugin/tests/test_fact_store.py:114:    def test_resolve_project_db_by_path(self):
+plugin/tests/test_fact_store.py:120:        resolved = resolve_project_db(str(self.project_dir))
+plugin/tests/test_fact_store.py:123:    def test_resolve_project_db_by_slug(self):
+plugin/tests/test_fact_store.py:129:        resolved = resolve_project_db(slug)
+plugin/tests/test_fact_store.py:132:    def test_resolve_project_db_not_found(self):
+plugin/tests/test_fact_store.py:134:        result = resolve_project_db("nonexistent-slug-xyz")
+plugin/tests/test_fact_store.py:139:        db_path = init_project_db(str(self.project_dir), "status-test")
+plugin/tests/test_fact_store.py:227:        rows = _rows(idx, "SELECT last_activity_at FROM project_registry WHERE slug=?", (slug,))
+plugin/tests/test_fact_store.py:240:        db_path = init_project_db(str(self.project_dir), "exp-test")
+
+exec
+/bin/bash -lc "sed -n '180,360p' plugin/fact_store.py" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+        if os.path.getsize(db_path) == 0:
+            raise ValueError(f"fact.db 是空文件（0 字节），无法读取: {db_path}")
+        # 注意：此处不做任何 mkdir/建库——_get_conn 只打开已存在的库（M1 P8 治本）
+        # timeout 参数即 busy_timeout，写锁冲突等待上限 30s。
+        conn = sqlite3.connect(db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        # Enable WAL mode for better concurrent write safety
+        conn.execute("PRAGMA journal_mode=WAL")
+        setattr(_local, key, conn)
+    return conn
+
+
+def _exec(db_path: str, sql: str, params: tuple = ()) -> None:
+    conn = _get_conn(db_path)
+    conn.execute(sql, params)
+    conn.commit()
+
+
+def _rows(db_path: str, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
+    cur = _get_conn(db_path).execute(sql, params)
+    return [dict(r) for r in cur.fetchall()]
+
+
+# ---------------------------------------------------------------------------
+# Init / schema
+# ---------------------------------------------------------------------------
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Idempotent schema migrations for pre-existing project DBs.
+
+    v1 → v1.1: experiments 表补 updated_at（Claude Code 完善后新库自带；
+    存量库 CREATE IF NOT EXISTS 不会加列，这里显式补）。"""
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()]
+        if "updated_at" not in cols:
+            conn.execute(
+                "ALTER TABLE experiments ADD COLUMN updated_at TEXT DEFAULT (datetime('now'))"
+            )
+            conn.commit()
+    except sqlite3.Error:
+        pass  # 表不存在等场景不阻塞
+
+
+def init_project_db(project_dir: str, slug: str) -> str:
+    """Create (if missing) the per-project fact.db and return its path."""
+    db_path = project_db_path(project_dir)
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        for ddl in _PROJECT_TABLES.values():
+            conn.execute(ddl)
+        _migrate(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+            ("schema_version", str(SCHEMA_VERSION)),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+            ("slug", slug),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def _central_migrate(conn: sqlite3.Connection) -> None:
+    """Idempotent central index migrations.
+
+    journals.name 唯一约束（upsert 前提）：清理历史重复行 + 建唯一索引
+    （存量表没有 UNIQUE 列定义）。"""
+    try:
+        # 去重：每个 name 保留最早一行
+        conn.execute(
+            "DELETE FROM journals WHERE id NOT IN "
+            "(SELECT MIN(id) FROM journals GROUP BY name)"
+        )
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+        conn.commit()
+    except sqlite3.Error:
+        pass
+
+
+def init_central_db() -> str:
+    """Create (if missing) the central fact-index.db and return its path."""
+    db_path = central_db_path()
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        for ddl in _CENTRAL_TABLES.values():
+            conn.execute(ddl)
+        _central_migrate(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def ensure_project(project_dir: str, slug: str, name: str = "") -> str:
+    """Idempotent project init + registry upsert. Returns db path."""
+    db_path = init_project_db(project_dir, slug)
+    init_central_db()
+    _exec(
+        central_db_path(),
+        """INSERT INTO project_registry(slug, db_path, name, updated_at)
+           VALUES(?,?,?,?)
+           ON CONFLICT(slug) DO UPDATE SET db_path=excluded.db_path,
+                                            name=excluded.name,
+                                            updated_at=excluded.updated_at""",
+        (slug, db_path, name or slug, now_iso()),
+    )
+    return db_path
+
+
+# ---------------------------------------------------------------------------
+# Project resolution
+# ---------------------------------------------------------------------------
+
+
+def resolve_project_db(project: str, cwd: str = "") -> Optional[str]:
+    """Resolve a `project` argument to a fact.db path.
+
+    Accepts, in order:
+      1. a directory path (…/<slug>/…) that exists / has fact.db
+      2. a slug registered in the central index
+      3. cwd if it already contains a fact.db
+    Returns None when unresolvable.
+    """
+    cand = project.strip() if project else ""
+    def _with_archive_status(path: str) -> str:
+        idx_path = central_db_path()
+        if os.path.exists(idx_path):
+            rows = _rows(idx_path, "SELECT status FROM project_registry WHERE db_path=?", (path,))
+            if rows and rows[0].get("status") == "archived":
+                return ArchivedProjectPath(path)
+        return path
+    if not cand:
+        if cwd and (Path(cwd) / "fact.db").exists():
+            return _with_archive_status(str(Path(cwd) / "fact.db"))
+        return None
+    p = Path(cand).expanduser()
+    if (p / "fact.db").exists():
+        return _with_archive_status(str(p / "fact.db"))
+    idx = central_db_path()
+    if os.path.exists(idx):
+        rows = _rows(idx, "SELECT db_path, status FROM project_registry WHERE slug=?", (cand,))
+        if rows and os.path.exists(rows[0]["db_path"]):
+            path = rows[0]["db_path"]
+            if rows[0].get("status") == "archived":
+                return ArchivedProjectPath(path)
+            return path
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+
+def status_of(db_path: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    # Whitelist tables to prevent SQL injection
+    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+    for table in allowed_tables:
+        try:
+            out[table] = _rows(db_path, f"SELECT COUNT(*) AS n FROM {table}")[0]["n"]
+        except sqlite3.Error:
+            out[table] = 0
+    out["recent_tasks"] = _recent(db_path, "tasks")
+    out["recent_decisions"] = _recent(db_path, "decisions")
+    out["recent_issues"] = _recent(db_path, "issues")
+    out["recent_experiments"] = _recent(db_path, "experiments")
+    return out
+
+
+def _recent(db_path: str, table: str, limit: int = 5) -> List[Dict[str, Any]]:
+    # Whitelist tables to prevent SQL injection
+    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+    if table not in allowed_tables:
+        return []
+
+codex
+The current storage layer has only placeholder migrations and v1 DDL. I’m replacing that section with explicit v2 schema helpers, version convergence, transactional upgrade/rollback, backup and row-count checks, then wiring migration into resolution and initialization. I’ll also add the required factory fixtures and eight focused tests without changing the existing test files.
+ERROR: Reconnecting... 1/5
+ERROR: Reconnecting... 2/5
+ERROR: Reconnecting... 3/5
+apply patch
+patch: completed
+/workspace/projects/fact-infra-plugin/plugin/fact_store.py
+diff --git a/plugin/fact_store.py b/plugin/fact_store.py
+index f9ed80edc8c59d9db0aa7d8c06cd6fc4f62f2bde..55d69015d1b447462fa641e86a83380f10708cb4
+--- a/plugin/fact_store.py
++++ b/plugin/fact_store.py
+@@ -4,20 +4,36 @@
+ - Project fact.db:  <project_dir>/fact.db   -- per-project source of truth
+ - Central index:    ~/.hermes/fact-index.db -- journals + project registry
+ 
+-Schema v1. Opening an existing DB runs auto-migration hooks (currently only
+-schema_version=1, so this is a no-op placeholder for future upgrades).
++Schema v2. ``PRAGMA user_version`` is the migration authority; the historical
++``meta.schema_version`` value is retained only for compatibility.
+ """
+ 
+ from __future__ import annotations
+ 
+ import os
++import shutil
+ import sqlite3
+ import threading
+ from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+-SCHEMA_VERSION = 1
++SCHEMA_VERSION = 2
++
++PHASE_TEMPLATES = {
++    "engineering": ["建档", "git", "产品设计", "技术方案", "迭代生成", "验证"],
++    "paper": ["选题", "检索", "大纲", "初稿", "投稿", "修回", "发表"],
++    "review": ["选题", "检索", "综合大纲", "撰写", "定稿"],
++    "revision": ["意见分析", "补实验", "写作", "提交"],
++    "grant": ["方向确定", "本子撰写", "形式审查", "函评", "会评", "提交"],
++    "patent": ["交底", "撰写", "提交", "答复"],
++    "clinical": ["建档", "方案", "迭代生成", "验证"],
++    "infra": ["建档", "方案", "迭代生成", "验证"],
++}
++
++
++class MigrationError(RuntimeError):
++    """Raised when a schema migration cannot complete atomically."""
+ 
+ 
+ class ArchivedProjectPath(str):
+@@ -89,8 +105,42 @@
+             updated_at TEXT DEFAULT (datetime('now'))
+         )
+     """,
++    "goals": """
++        CREATE TABLE IF NOT EXISTS goals (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            title TEXT NOT NULL,
++            done_criteria TEXT,
++            status TEXT NOT NULL DEFAULT 'active'
++                   CHECK (status IN ('active','done','abandoned')),
++            parent_goal_id INTEGER,
++            phase TEXT,
++            origin TEXT NOT NULL DEFAULT 'normal'
++                   CHECK (origin IN ('normal','backfilled')),
++            position INTEGER,
++            created_at TEXT DEFAULT (datetime('now')),
++            completed_at TEXT
++        )
++    """,
++    "events": """
++        CREATE TABLE IF NOT EXISTS events (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            goal_id INTEGER,
++            phase TEXT,
++            text TEXT NOT NULL,
++            refs TEXT,
++            created_at TEXT DEFAULT (datetime('now')),
++            updated_at TEXT DEFAULT (datetime('now'))
++        )
++    """,
+ }
+ 
++_PROJECT_V2_INDEXES = (
++    "CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status)",
++    "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals(parent_goal_id)",
++    "CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id)",
++    "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
++)
++
+ _CENTRAL_TABLES = {
+     "journals": """
+         CREATE TABLE IF NOT EXISTS journals (
+@@ -123,7 +173,9 @@
+             summary TEXT,
+             target_journal TEXT,
+             last_activity_at TEXT,
+-            updated_at TEXT
++            updated_at TEXT,
++            category TEXT,
++            archived_at TEXT
+         )
+     """,
+ }
+
+diff --git a/plugin/fact_store.py b/plugin/fact_store.py
+index f9ed80edc8c59d9db0aa7d8c06cd6fc4f62f2bde..55d69015d1b447462fa641e86a83380f10708cb4
+--- a/plugin/fact_store.py
++++ b/plugin/fact_store.py
+@@ -4,20 +4,36 @@
+ - Project fact.db:  <project_dir>/fact.db   -- per-project source of truth
+ - Central index:    ~/.hermes/fact-index.db -- journals + project registry
+ 
+-Schema v1. Opening an existing DB runs auto-migration hooks (currently only
+-schema_version=1, so this is a no-op placeholder for future upgrades).
++Schema v2. ``PRAGMA user_version`` is the migration authority; the historical
++``meta.schema_version`` value is retained only for compatibility.
+ """
+ 
+ from __future__ import annotations
+ 
+ import os
++import shutil
+ import sqlite3
+ import threading
+ from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+-SCHEMA_VERSION = 1
++SCHEMA_VERSION = 2
++
++PHASE_TEMPLATES = {
++    "engineering": ["建档", "git", "产品设计", "技术方案", "迭代生成", "验证"],
++    "paper": ["选题", "检索", "大纲", "初稿", "投稿", "修回", "发表"],
++    "review": ["选题", "检索", "综合大纲", "撰写", "定稿"],
++    "revision": ["意见分析", "补实验", "写作", "提交"],
++    "grant": ["方向确定", "本子撰写", "形式审查", "函评", "会评", "提交"],
++    "patent": ["交底", "撰写", "提交", "答复"],
++    "clinical": ["建档", "方案", "迭代生成", "验证"],
++    "infra": ["建档", "方案", "迭代生成", "验证"],
++}
++
++
++class MigrationError(RuntimeError):
++    """Raised when a schema migration cannot complete atomically."""
+ 
+ 
+ class ArchivedProjectPath(str):
+@@ -89,8 +105,42 @@
+             updated_at TEXT DEFAULT (datetime('now'))
+         )
+     """,
++    "goals": """
++        CREATE TABLE IF NOT EXISTS goals (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            title TEXT NOT NULL,
++            done_criteria TEXT,
++            status TEXT NOT NULL DEFAULT 'active'
++                   CHECK (status IN ('active','done','abandoned')),
++            parent_goal_id INTEGER,
++            phase TEXT,
++            origin TEXT NOT NULL DEFAULT 'normal'
++                   CHECK (origin IN ('normal','backfilled')),
++            position INTEGER,
++            created_at TEXT DEFAULT (datetime('now')),
++            completed_at TEXT
++        )
++    """,
++    "events": """
++        CREATE TABLE IF NOT EXISTS events (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            goal_id INTEGER,
++            phase TEXT,
++            text TEXT NOT NULL,
++            refs TEXT,
++            created_at TEXT DEFAULT (datetime('now')),
++            updated_at TEXT DEFAULT (datetime('now'))
++        )
++    """,
+ }
+ 
++_PROJECT_V2_INDEXES = (
++    "CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status)",
++    "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals(parent_goal_id)",
++    "CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id)",
++    "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
++)
++
+ _CENTRAL_TABLES = {
+     "journals": """
+         CREATE TABLE IF NOT EXISTS journals (
+@@ -123,7 +173,9 @@
+             summary TEXT,
+             target_journal TEXT,
+             last_activity_at TEXT,
+-            updated_at TEXT
++            updated_at TEXT,
++            category TEXT,
++            archived_at TEXT
+         )
+     """,
+ }
+
+apply patch
+patch: completed
+/workspace/projects/fact-infra-plugin/plugin/fact_store.py
+diff --git a/plugin/fact_store.py b/plugin/fact_store.py
+index f9ed80edc8c59d9db0aa7d8c06cd6fc4f62f2bde..8fdaa826d0d3c32d532ad3a7e62d799404efd9e8
+--- a/plugin/fact_store.py
++++ b/plugin/fact_store.py
+@@ -4,21 +4,37 @@
+ - Project fact.db:  <project_dir>/fact.db   -- per-project source of truth
+ - Central index:    ~/.hermes/fact-index.db -- journals + project registry
+ 
+-Schema v1. Opening an existing DB runs auto-migration hooks (currently only
+-schema_version=1, so this is a no-op placeholder for future upgrades).
++Schema v2. ``PRAGMA user_version`` is the migration authority; the historical
++``meta.schema_version`` value is retained only for compatibility.
+ """
+ 
+ from __future__ import annotations
+ 
+ import os
++import shutil
+ import sqlite3
+ import threading
+ from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+-SCHEMA_VERSION = 1
++SCHEMA_VERSION = 2
+ 
++PHASE_TEMPLATES = {
++    "engineering": ["建档", "git", "产品设计", "技术方案", "迭代生成", "验证"],
++    "paper": ["选题", "检索", "大纲", "初稿", "投稿", "修回", "发表"],
++    "review": ["选题", "检索", "综合大纲", "撰写", "定稿"],
++    "revision": ["意见分析", "补实验", "写作", "提交"],
++    "grant": ["方向确定", "本子撰写", "形式审查", "函评", "会评", "提交"],
++    "patent": ["交底", "撰写", "提交", "答复"],
++    "clinical": ["建档", "方案", "迭代生成", "验证"],
++    "infra": ["建档", "方案", "迭代生成", "验证"],
++}
++
++
++class MigrationError(RuntimeError):
++    """Raised when a schema migration cannot complete atomically."""
++
+ 
+ class ArchivedProjectPath(str):
+     """Marker returned when a registry entry points to an archived project."""
+@@ -89,8 +105,42 @@
+             updated_at TEXT DEFAULT (datetime('now'))
+         )
+     """,
++    "goals": """
++        CREATE TABLE IF NOT EXISTS goals (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            title TEXT NOT NULL,
++            done_criteria TEXT,
++            status TEXT NOT NULL DEFAULT 'active'
++                   CHECK (status IN ('active','done','abandoned')),
++            parent_goal_id INTEGER,
++            phase TEXT,
++            origin TEXT NOT NULL DEFAULT 'normal'
++                   CHECK (origin IN ('normal','backfilled')),
++            position INTEGER,
++            created_at TEXT DEFAULT (datetime('now')),
++            completed_at TEXT
++        )
++    """,
++    "events": """
++        CREATE TABLE IF NOT EXISTS events (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            goal_id INTEGER,
++            phase TEXT,
++            text TEXT NOT NULL,
++            refs TEXT,
++            created_at TEXT DEFAULT (datetime('now')),
++            updated_at TEXT DEFAULT (datetime('now'))
++        )
++    """,
+ }
+ 
++_PROJECT_V2_INDEXES = (
++    "CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status)",
++    "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals(parent_goal_id)",
++    "CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id)",
++    "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
++)
++
+ _CENTRAL_TABLES = {
+     "journals": """
+         CREATE TABLE IF NOT EXISTS journals (
+@@ -123,7 +173,9 @@
+             summary TEXT,
+             target_journal TEXT,
+             last_activity_at TEXT,
+-            updated_at TEXT
++            updated_at TEXT,
++            category TEXT,
++            archived_at TEXT
+         )
+     """,
+ }
+@@ -205,20 +257,115 @@
+ # ---------------------------------------------------------------------------
+ 
+ 
+-def _migrate(conn: sqlite3.Connection) -> None:
+-    """Idempotent schema migrations for pre-existing project DBs.
++def _table_names(conn: sqlite3.Connection) -> set[str]:
++    return {
++        row[0]
++        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
++    }
++
++
++def _read_user_version(conn: sqlite3.Connection) -> int:
++    return conn.execute("PRAGMA user_version").fetchone()[0]
++
++
++def _set_user_version(conn: sqlite3.Connection, version: int) -> None:
++    conn.execute(f"PRAGMA user_version = {version}")
++
++
++def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
++    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
++    if column not in columns:
++        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
++
++
++def _create_project_v2(conn: sqlite3.Connection) -> None:
++    for ddl in _PROJECT_TABLES.values():
++        conn.execute(ddl)
++    for ddl in _PROJECT_V2_INDEXES:
++        conn.execute(ddl)
++
++
++def _step_1_to_1_1(conn: sqlite3.Connection) -> None:
++    _add_column_if_missing(
++        conn, "experiments", "updated_at", "updated_at TEXT DEFAULT (datetime('now'))"
++    )
+ 
+-    v1 → v1.1: experiments 表补 updated_at（Claude Code 完善后新库自带；
+-    存量库 CREATE IF NOT EXISTS 不会加列，这里显式补）。"""
++
++def _step_1_1_to_2(conn: sqlite3.Connection) -> None:
++    conn.execute(_PROJECT_TABLES["goals"])
++    conn.execute(_PROJECT_TABLES["events"])
++    for ddl in _PROJECT_V2_INDEXES:
++        conn.execute(ddl)
++    _add_column_if_missing(conn, "tasks", "goal_id", "goal_id INTEGER")
++    _add_column_if_missing(conn, "issues", "goal_id", "goal_id INTEGER")
++    _add_column_if_missing(conn, "experiments", "goal_id", "goal_id INTEGER")
++
++
++def _project_row_counts(conn: sqlite3.Connection) -> Dict[str, int]:
++    return {
++        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
++        for table in ("tasks", "decisions", "issues", "experiments")
++    }
++
++
++def _migrate_v2_project(conn: sqlite3.Connection, db_path: str) -> None:
++    """Converge a project database to v2 in one transaction."""
++    uv = _read_user_version(conn)
++    tables = _table_names(conn)
++    if uv == 0:
++        if "meta" in tables:
++            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
++            if row and row[0] is not None:
++                try:
++                    uv = int(row[0])
++                except ValueError as exc:
++                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
++                conn.execute("BEGIN IMMEDIATE")
++                try:
++                    _set_user_version(conn, uv)
++                    conn.commit()
++                except sqlite3.Error as exc:
++                    conn.rollback()
++                    raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
++            elif tables == {"meta"}:
++                uv = 0
++            else:
++                raise MigrationError("无法确定项目库 schema 版本")
++        elif not tables:
++            conn.execute("BEGIN IMMEDIATE")
++            try:
++                _create_project_v2(conn)
++                _set_user_version(conn, SCHEMA_VERSION)
++                conn.commit()
++                return
++            except sqlite3.Error as exc:
++                conn.rollback()
++                raise MigrationError(f"schema 迁移失败: {exc}") from exc
++    if uv >= SCHEMA_VERSION:
++        return
++    if uv != 1:
++        raise MigrationError(f"未知 schema 版本: {uv}")
++
++    backup_path = f"{db_path}.pre-v2.bak"
++    if not os.path.exists(backup_path):
++        try:
++            shutil.copy2(db_path, backup_path)
++        except OSError as exc:
++            raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+     try:
+-        cols = [r[1] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()]
+-        if "updated_at" not in cols:
+-            conn.execute(
+-                "ALTER TABLE experiments ADD COLUMN updated_at TEXT DEFAULT (datetime('now'))"
+-            )
+-            conn.commit()
+-    except sqlite3.Error:
+-        pass  # 表不存在等场景不阻塞
++        conn.execute("BEGIN IMMEDIATE")
++        before = _project_row_counts(conn)
++        _step_1_to_1_1(conn)
++        _step_1_1_to_2(conn)
++        if _project_row_counts(conn) != before:
++            raise MigrationError("迁移前后核心表行数不一致")
++        _set_user_version(conn, SCHEMA_VERSION)
++        conn.commit()
++    except (sqlite3.Error, MigrationError) as exc:
++        conn.rollback()
++        if isinstance(exc, MigrationError):
++            raise
++        raise MigrationError(f"schema 迁移失败: {exc}") from exc
+ 
+ 
+ def init_project_db(project_dir: str, slug: str) -> str:
+@@ -227,38 +374,39 @@
+     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+     conn = sqlite3.connect(db_path)
+     try:
+-        for ddl in _PROJECT_TABLES.values():
+-            conn.execute(ddl)
+-        _migrate(conn)
+-        conn.execute(
+-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+-            ("schema_version", str(SCHEMA_VERSION)),
+-        )
+-        conn.execute(
+-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+-            ("slug", slug),
+-        )
++        _migrate_v2_project(conn, db_path)
++        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", ("schema_version", "1"))
++        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", ("slug", slug))
+         conn.commit()
+     finally:
+         conn.close()
+     return db_path
+ 
+ 
+-def _central_migrate(conn: sqlite3.Connection) -> None:
+-    """Idempotent central index migrations.
++def _step_central_1_to_2(conn: sqlite3.Connection) -> None:
++    conn.execute("DELETE FROM journals WHERE id NOT IN (SELECT MIN(id) FROM journals GROUP BY name)")
++    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
++    _add_column_if_missing(conn, "project_registry", "category", "category TEXT")
++    _add_column_if_missing(conn, "project_registry", "archived_at", "archived_at TEXT")
++
+ 
+-    journals.name 唯一约束（upsert 前提）：清理历史重复行 + 建唯一索引
+-    （存量表没有 UNIQUE 列定义）。"""
++def _migrate_v2_central(conn: sqlite3.Connection) -> None:
++    uv = _read_user_version(conn)
++    if uv >= SCHEMA_VERSION:
++        return
+     try:
+-        # 去重：每个 name 保留最早一行
+-        conn.execute(
+-            "DELETE FROM journals WHERE id NOT IN "
+-            "(SELECT MIN(id) FROM journals GROUP BY name)"
+-        )
+-        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
++        conn.execute("BEGIN IMMEDIATE")
++        if "project_registry" in _table_names(conn):
++            _step_central_1_to_2(conn)
++        else:
++            for ddl in _CENTRAL_TABLES.values():
++                conn.execute(ddl)
++            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
++        _set_user_version(conn, SCHEMA_VERSION)
+         conn.commit()
+-    except sqlite3.Error:
+-        pass
++    except sqlite3.Error as exc:
++        conn.rollback()
++        raise MigrationError(f"中央索引 schema 迁移失败: {exc}") from exc
+ 
+ 
+ def init_central_db() -> str:
+@@ -267,10 +415,7 @@
+     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+     conn = sqlite3.connect(db_path)
+     try:
+-        for ddl in _CENTRAL_TABLES.values():
+-            conn.execute(ddl)
+-        _central_migrate(conn)
+-        conn.commit()
++        _migrate_v2_central(conn)
+     finally:
+         conn.close()
+     return db_path
+
+diff --git a/plugin/fact_store.py b/plugin/fact_store.py
+index f9ed80edc8c59d9db0aa7d8c06cd6fc4f62f2bde..8fdaa826d0d3c32d532ad3a7e62d799404efd9e8
+--- a/plugin/fact_store.py
++++ b/plugin/fact_store.py
+@@ -4,21 +4,37 @@
+ - Project fact.db:  <project_dir>/fact.db   -- per-project source of truth
+ - Central index:    ~/.hermes/fact-index.db -- journals + project registry
+ 
+-Schema v1. Opening an existing DB runs auto-migration hooks (currently only
+-schema_version=1, so this is a no-op placeholder for future upgrades).
++Schema v2. ``PRAGMA user_version`` is the migration authority; the historical
++``meta.schema_version`` value is retained only for compatibility.
+ """
+ 
+ from __future__ import annotations
+ 
+ import os
++import shutil
+ import sqlite3
+ import threading
+ from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+-SCHEMA_VERSION = 1
++SCHEMA_VERSION = 2
+ 
++PHASE_TEMPLATES = {
++    "engineering": ["建档", "git", "产品设计", "技术方案", "迭代生成", "验证"],
++    "paper": ["选题", "检索", "大纲", "初稿", "投稿", "修回", "发表"],
++    "review": ["选题", "检索", "综合大纲", "撰写", "定稿"],
++    "revision": ["意见分析", "补实验", "写作", "提交"],
++    "grant": ["方向确定", "本子撰写", "形式审查", "函评", "会评", "提交"],
++    "patent": ["交底", "撰写", "提交", "答复"],
++    "clinical": ["建档", "方案", "迭代生成", "验证"],
++    "infra": ["建档", "方案", "迭代生成", "验证"],
++}
++
++
++class MigrationError(RuntimeError):
++    """Raised when a schema migration cannot complete atomically."""
++
+ 
+ class ArchivedProjectPath(str):
+     """Marker returned when a registry entry points to an archived project."""
+@@ -89,8 +105,42 @@
+             updated_at TEXT DEFAULT (datetime('now'))
+         )
+     """,
++    "goals": """
++        CREATE TABLE IF NOT EXISTS goals (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            title TEXT NOT NULL,
++            done_criteria TEXT,
++            status TEXT NOT NULL DEFAULT 'active'
++                   CHECK (status IN ('active','done','abandoned')),
++            parent_goal_id INTEGER,
++            phase TEXT,
++            origin TEXT NOT NULL DEFAULT 'normal'
++                   CHECK (origin IN ('normal','backfilled')),
++            position INTEGER,
++            created_at TEXT DEFAULT (datetime('now')),
++            completed_at TEXT
++        )
++    """,
++    "events": """
++        CREATE TABLE IF NOT EXISTS events (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            goal_id INTEGER,
++            phase TEXT,
++            text TEXT NOT NULL,
++            refs TEXT,
++            created_at TEXT DEFAULT (datetime('now')),
++            updated_at TEXT DEFAULT (datetime('now'))
++        )
++    """,
+ }
+ 
++_PROJECT_V2_INDEXES = (
++    "CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status)",
++    "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals(parent_goal_id)",
++    "CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id)",
++    "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
++)
++
+ _CENTRAL_TABLES = {
+     "journals": """
+         CREATE TABLE IF NOT EXISTS journals (
+@@ -123,7 +173,9 @@
+             summary TEXT,
+             target_journal TEXT,
+             last_activity_at TEXT,
+-            updated_at TEXT
++            updated_at TEXT,
++            category TEXT,
++            archived_at TEXT
+         )
+     """,
+ }
+@@ -205,20 +257,115 @@
+ # ---------------------------------------------------------------------------
+ 
+ 
+-def _migrate(conn: sqlite3.Connection) -> None:
+-    """Idempotent schema migrations for pre-existing project DBs.
++def _table_names(conn: sqlite3.Connection) -> set[str]:
++    return {
++        row[0]
++        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
++    }
++
++
++def _read_user_version(conn: sqlite3.Connection) -> int:
++    return conn.execute("PRAGMA user_version").fetchone()[0]
++
++
++def _set_user_version(conn: sqlite3.Connection, version: int) -> None:
++    conn.execute(f"PRAGMA user_version = {version}")
++
++
++def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
++    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
++    if column not in columns:
++        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
++
++
++def _create_project_v2(conn: sqlite3.Connection) -> None:
++    for ddl in _PROJECT_TABLES.values():
++        conn.execute(ddl)
++    for ddl in _PROJECT_V2_INDEXES:
++        conn.execute(ddl)
++
++
++def _step_1_to_1_1(conn: sqlite3.Connection) -> None:
++    _add_column_if_missing(
++        conn, "experiments", "updated_at", "updated_at TEXT DEFAULT (datetime('now'))"
++    )
+ 
+-    v1 → v1.1: experiments 表补 updated_at（Claude Code 完善后新库自带；
+-    存量库 CREATE IF NOT EXISTS 不会加列，这里显式补）。"""
++
++def _step_1_1_to_2(conn: sqlite3.Connection) -> None:
++    conn.execute(_PROJECT_TABLES["goals"])
++    conn.execute(_PROJECT_TABLES["events"])
++    for ddl in _PROJECT_V2_INDEXES:
++        conn.execute(ddl)
++    _add_column_if_missing(conn, "tasks", "goal_id", "goal_id INTEGER")
++    _add_column_if_missing(conn, "issues", "goal_id", "goal_id INTEGER")
++    _add_column_if_missing(conn, "experiments", "goal_id", "goal_id INTEGER")
++
++
++def _project_row_counts(conn: sqlite3.Connection) -> Dict[str, int]:
++    return {
++        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
++        for table in ("tasks", "decisions", "issues", "experiments")
++    }
++
++
++def _migrate_v2_project(conn: sqlite3.Connection, db_path: str) -> None:
++    """Converge a project database to v2 in one transaction."""
++    uv = _read_user_version(conn)
++    tables = _table_names(conn)
++    if uv == 0:
++        if "meta" in tables:
++            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
++            if row and row[0] is not None:
++                try:
++                    uv = int(row[0])
++                except ValueError as exc:
++                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
++                conn.execute("BEGIN IMMEDIATE")
++                try:
++                    _set_user_version(conn, uv)
++                    conn.commit()
++                except sqlite3.Error as exc:
++                    conn.rollback()
++                    raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
++            elif tables == {"meta"}:
++                uv = 0
++            else:
++                raise MigrationError("无法确定项目库 schema 版本")
++        elif not tables:
++            conn.execute("BEGIN IMMEDIATE")
++            try:
++                _create_project_v2(conn)
++                _set_user_version(conn, SCHEMA_VERSION)
++                conn.commit()
++                return
++            except sqlite3.Error as exc:
++                conn.rollback()
++                raise MigrationError(f"schema 迁移失败: {exc}") from exc
++    if uv >= SCHEMA_VERSION:
++        return
++    if uv != 1:
++        raise MigrationError(f"未知 schema 版本: {uv}")
++
++    backup_path = f"{db_path}.pre-v2.bak"
++    if not os.path.exists(backup_path):
++        try:
++            shutil.copy2(db_path, backup_path)
++        except OSError as exc:
++            raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+     try:
+-        cols = [r[1] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()]
+-        if "updated_at" not in cols:
+-            conn.execute(
+-                "ALTER TABLE experiments ADD COLUMN updated_at TEXT DEFAULT (datetime('now'))"
+-            )
+-            conn.commit()
+-    except sqlite3.Error:
+-        pass  # 表不存在等场景不阻塞
++        conn.execute("BEGIN IMMEDIATE")
++        before = _project_row_counts(conn)
++        _step_1_to_1_1(conn)
++        _step_1_1_to_2(conn)
++        if _project_row_counts(conn) != before:
++            raise MigrationError("迁移前后核心表行数不一致")
++        _set_user_version(conn, SCHEMA_VERSION)
++        conn.commit()
++    except (sqlite3.Error, MigrationError) as exc:
++        conn.rollback()
++        if isinstance(exc, MigrationError):
++            raise
++        raise MigrationError(f"schema 迁移失败: {exc}") from exc
+ 
+ 
+ def init_project_db(project_dir: str, slug: str) -> str:
+@@ -227,38 +374,39 @@
+     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+     conn = sqlite3.connect(db_path)
+     try:
+-        for ddl in _PROJECT_TABLES.values():
+-            conn.execute(ddl)
+-        _migrate(conn)
+-        conn.execute(
+-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+-            ("schema_version", str(SCHEMA_VERSION)),
+-        )
+-        conn.execute(
+-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+-            ("slug", slug),
+-        )
++        _migrate_v2_project(conn, db_path)
++        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", ("schema_version", "1"))
++        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", ("slug", slug))
+         conn.commit()
+     finally:
+         conn.close()
+     return db_path
+ 
+ 
+-def _central_migrate(conn: sqlite3.Connection) -> None:
+-    """Idempotent central index migrations.
++def _step_central_1_to_2(conn: sqlite3.Connection) -> None:
++    conn.execute("DELETE FROM journals WHERE id NOT IN (SELECT MIN(id) FROM journals GROUP BY name)")
++    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
++    _add_column_if_missing(conn, "project_registry", "category", "category TEXT")
++    _add_column_if_missing(conn, "project_registry", "archived_at", "archived_at TEXT")
++
+ 
+-    journals.name 唯一约束（upsert 前提）：清理历史重复行 + 建唯一索引
+-    （存量表没有 UNIQUE 列定义）。"""
++def _migrate_v2_central(conn: sqlite3.Connection) -> None:
++    uv = _read_user_version(conn)
++    if uv >= SCHEMA_VERSION:
++        return
+     try:
+-        # 去重：每个 name 保留最早一行
+-        conn.execute(
+-            "DELETE FROM journals WHERE id NOT IN "
+-            "(SELECT MIN(id) FROM journals GROUP BY name)"
+-        )
+-        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
++        conn.execute("BEGIN IMMEDIATE")
++        if "project_registry" in _table_names(conn):
++            _step_central_1_to_2(conn)
++        else:
++            for ddl in _CENTRAL_TABLES.values():
++                conn.execute(ddl)
++            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
++        _set_user_version(conn, SCHEMA_VERSION)
+         conn.commit()
+-    except sqlite3.Error:
+-        pass
++    except sqlite3.Error as exc:
++        conn.rollback()
++        raise MigrationError(f"中央索引 schema 迁移失败: {exc}") from exc
+ 
+ 
+ def init_central_db() -> str:
+@@ -267,10 +415,7 @@
+     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+     conn = sqlite3.connect(db_path)
+     try:
+-        for ddl in _CENTRAL_TABLES.values():
+-            conn.execute(ddl)
+-        _central_migrate(conn)
+-        conn.commit()
++        _migrate_v2_central(conn)
+     finally:
+         conn.close()
+     return db_path
+
