@@ -4,20 +4,36 @@ Layout (per DESIGN.md):
 - Project fact.db:  <project_dir>/fact.db   -- per-project source of truth
 - Central index:    ~/.hermes/fact-index.db -- journals + project registry
 
-Schema v1. Opening an existing DB runs auto-migration hooks (currently only
-schema_version=1, so this is a no-op placeholder for future upgrades).
+Schema v2. ``PRAGMA user_version`` is the migration authority; the historical
+``meta.schema_version`` value is retained only for compatibility.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+PHASE_TEMPLATES = {
+    "engineering": ["建档", "git", "产品设计", "技术方案", "迭代生成", "验证"],
+    "paper": ["选题", "检索", "大纲", "初稿", "投稿", "修回", "发表"],
+    "review": ["选题", "检索", "综合大纲", "撰写", "定稿"],
+    "revision": ["意见分析", "补实验", "写作", "提交"],
+    "grant": ["方向确定", "本子撰写", "形式审查", "函评", "会评", "提交"],
+    "patent": ["交底", "撰写", "提交", "答复"],
+    "clinical": ["建档", "方案", "迭代生成", "验证"],
+    "infra": ["建档", "方案", "迭代生成", "验证"],
+}
+
+
+class MigrationError(RuntimeError):
+    """Raised when a schema migration cannot complete atomically."""
 
 
 class ArchivedProjectPath(str):
@@ -89,7 +105,41 @@ _PROJECT_TABLES = {
             updated_at TEXT DEFAULT (datetime('now'))
         )
     """,
+    "goals": """
+        CREATE TABLE IF NOT EXISTS goals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            done_criteria TEXT,
+            status TEXT NOT NULL DEFAULT 'active'
+                   CHECK (status IN ('active','done','abandoned')),
+            parent_goal_id INTEGER,
+            phase TEXT,
+            origin TEXT NOT NULL DEFAULT 'normal'
+                   CHECK (origin IN ('normal','backfilled')),
+            position INTEGER,
+            created_at TEXT DEFAULT (datetime('now')),
+            completed_at TEXT
+        )
+    """,
+    "events": """
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            goal_id INTEGER,
+            phase TEXT,
+            text TEXT NOT NULL,
+            refs TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
 }
+
+_PROJECT_V2_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status)",
+    "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals(parent_goal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
+)
 
 _CENTRAL_TABLES = {
     "journals": """
@@ -123,7 +173,9 @@ _CENTRAL_TABLES = {
             summary TEXT,
             target_journal TEXT,
             last_activity_at TEXT,
-            updated_at TEXT
+            updated_at TEXT,
+            category TEXT,
+            archived_at TEXT
         )
     """,
 }
@@ -205,20 +257,127 @@ def _rows(db_path: str, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    """Idempotent schema migrations for pre-existing project DBs.
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    return {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
 
-    v1 → v1.1: experiments 表补 updated_at（Claude Code 完善后新库自带；
-    存量库 CREATE IF NOT EXISTS 不会加列，这里显式补）。"""
+
+def _read_user_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _set_user_version(conn: sqlite3.Connection, version: int) -> None:
+    conn.execute(f"PRAGMA user_version = {version}")
+
+
+def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
+def _create_project_v2(conn: sqlite3.Connection) -> None:
+    for ddl in _PROJECT_TABLES.values():
+        conn.execute(ddl)
+    for ddl in _PROJECT_V2_INDEXES:
+        conn.execute(ddl)
+
+
+def _step_1_to_1_1(conn: sqlite3.Connection) -> None:
+    """Add experiments.updated_at if missing (legacy v1 db quirk).
+
+    SQLite restriction: ALTER TABLE ADD COLUMN cannot use a non-constant DEFAULT
+    (e.g. datetime('now')) — that is only allowed when CREATING a new table.
+    Migration adds the column without DEFAULT, then back-fills existing rows so
+    downstream code can treat the column as populated. New v2 dbs get the
+    DEFAULT clause via CREATE TABLE in `_create_project_v2`.
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(experiments)")}
+    if "updated_at" not in cols:
+        conn.execute("ALTER TABLE experiments ADD COLUMN updated_at TEXT")
+        conn.execute(
+            "UPDATE experiments SET updated_at = datetime('now') "
+            "WHERE updated_at IS NULL OR updated_at = ''"
+        )
+
+
+def _step_1_1_to_2(conn: sqlite3.Connection) -> None:
+    conn.execute(_PROJECT_TABLES["goals"])
+    conn.execute(_PROJECT_TABLES["events"])
+    for ddl in _PROJECT_V2_INDEXES:
+        conn.execute(ddl)
+    _add_column_if_missing(conn, "tasks", "goal_id", "goal_id INTEGER")
+    _add_column_if_missing(conn, "issues", "goal_id", "goal_id INTEGER")
+    _add_column_if_missing(conn, "experiments", "goal_id", "goal_id INTEGER")
+
+
+def _project_row_counts(conn: sqlite3.Connection) -> Dict[str, int]:
+    return {
+        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        for table in ("tasks", "decisions", "issues", "experiments")
+    }
+
+
+def _migrate_v2_project(conn: sqlite3.Connection, db_path: str) -> None:
+    """Converge a project database to v2 in one transaction."""
+    uv = _read_user_version(conn)
+    tables = _table_names(conn)
+    if uv == 0:
+        if "meta" in tables:
+            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            if row and row[0] is not None:
+                try:
+                    uv = int(row[0])
+                except ValueError as exc:
+                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    _set_user_version(conn, uv)
+                    conn.commit()
+                except sqlite3.Error as exc:
+                    conn.rollback()
+                    raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+            elif tables == {"meta"}:
+                uv = 0
+            else:
+                raise MigrationError("无法确定项目库 schema 版本")
+        elif not tables:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _create_project_v2(conn)
+                _set_user_version(conn, SCHEMA_VERSION)
+                conn.commit()
+                return
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise MigrationError(f"schema 迁移失败: {exc}") from exc
+    if uv >= SCHEMA_VERSION:
+        return
+    if uv != 1:
+        raise MigrationError(f"未知 schema 版本: {uv}")
+
+    backup_path = f"{db_path}.pre-v2.bak"
+    if not os.path.exists(backup_path):
+        try:
+            shutil.copy2(db_path, backup_path)
+        except OSError as exc:
+            raise MigrationError(f"创建迁移备份失败: {exc}") from exc
     try:
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()]
-        if "updated_at" not in cols:
-            conn.execute(
-                "ALTER TABLE experiments ADD COLUMN updated_at TEXT DEFAULT (datetime('now'))"
-            )
-            conn.commit()
-    except sqlite3.Error:
-        pass  # 表不存在等场景不阻塞
+        conn.execute("BEGIN IMMEDIATE")
+        before = _project_row_counts(conn)
+        _step_1_to_1_1(conn)
+        _step_1_1_to_2(conn)
+        if _project_row_counts(conn) != before:
+            raise MigrationError("迁移前后核心表行数不一致")
+        _set_user_version(conn, SCHEMA_VERSION)
+        conn.commit()
+    except (sqlite3.Error, MigrationError) as exc:
+        conn.rollback()
+        if isinstance(exc, MigrationError):
+            raise
+        raise MigrationError(f"schema 迁移失败: {exc}") from exc
 
 
 def init_project_db(project_dir: str, slug: str) -> str:
@@ -227,38 +386,39 @@ def init_project_db(project_dir: str, slug: str) -> str:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     try:
-        for ddl in _PROJECT_TABLES.values():
-            conn.execute(ddl)
-        _migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
-            ("schema_version", str(SCHEMA_VERSION)),
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
-            ("slug", slug),
-        )
+        _migrate_v2_project(conn, db_path)
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", ("schema_version", "1"))
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", ("slug", slug))
         conn.commit()
     finally:
         conn.close()
     return db_path
 
 
-def _central_migrate(conn: sqlite3.Connection) -> None:
-    """Idempotent central index migrations.
+def _step_central_1_to_2(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM journals WHERE id NOT IN (SELECT MIN(id) FROM journals GROUP BY name)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+    _add_column_if_missing(conn, "project_registry", "category", "category TEXT")
+    _add_column_if_missing(conn, "project_registry", "archived_at", "archived_at TEXT")
 
-    journals.name 唯一约束（upsert 前提）：清理历史重复行 + 建唯一索引
-    （存量表没有 UNIQUE 列定义）。"""
+
+def _migrate_v2_central(conn: sqlite3.Connection) -> None:
+    uv = _read_user_version(conn)
+    if uv >= SCHEMA_VERSION:
+        return
     try:
-        # 去重：每个 name 保留最早一行
-        conn.execute(
-            "DELETE FROM journals WHERE id NOT IN "
-            "(SELECT MIN(id) FROM journals GROUP BY name)"
-        )
-        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+        conn.execute("BEGIN IMMEDIATE")
+        if "project_registry" in _table_names(conn):
+            _step_central_1_to_2(conn)
+        else:
+            for ddl in _CENTRAL_TABLES.values():
+                conn.execute(ddl)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+        _set_user_version(conn, SCHEMA_VERSION)
         conn.commit()
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise MigrationError(f"中央索引 schema 迁移失败: {exc}") from exc
 
 
 def init_central_db() -> str:
@@ -267,10 +427,7 @@ def init_central_db() -> str:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     try:
-        for ddl in _CENTRAL_TABLES.values():
-            conn.execute(ddl)
-        _central_migrate(conn)
-        conn.commit()
+        _migrate_v2_central(conn)
     finally:
         conn.close()
     return db_path

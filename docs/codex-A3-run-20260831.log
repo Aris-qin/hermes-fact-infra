@@ -1,0 +1,1454 @@
+Reading additional input from stdin...
+OpenAI Codex v0.151.0
+--------
+workdir: /workspace/projects/fact-infra-plugin
+model: gpt-5.6-terra
+provider: morecode
+approval: never
+sandbox: danger-full-access
+reasoning effort: none
+reasoning summaries: none
+session id: 01a056f2-207e-7be0-bb24-3b51dc1be83c
+--------
+user
+The schema + migration code in plugin/fact_store.py is done. ONLY add tests. (1) Extend plugin/tests/conftest.py with a make_project(tmp_path, slug, shape) factory — shapes: v1 (4 tables + meta.schema_version='1' + 3 rows in each), v2 (empty), empty (no db), legacy-exp (v1 missing experiments.updated_at), zero-bytes (0-byte), legacy-central (5-row project_registry + uv=0). Also add a session fixture monkeypatching FACT_INDEX_DB to tmp path. (2) Create plugin/tests/test_m2_schema.py with these 8 tests: T1 fresh init -> uv=2 + goals/events exist; T2 v1 db auto-migrate + row counts match + .pre-v2.bak exists; T3 legacy-exp -> 1->1.1 adds updated_at; T7 goals CHECK status='xxx' raises IntegrityError; T8 concurrent: A holds BEGIN IMMEDIATE, B INSERT waits then succeeds (no OperationalError: locked); T11 migration failure: monkeypatch _step_1_1_to_2 to raise -> ROLLBACK + uv unchanged + bak exists + next resolve retries clean; T15 downgrade: v2 db opened by v1-only code (no goals/events tables exposed via SELECT) still works for tasks/decisions; T16 central legacy: legacy 5-row registry + uv=0 -> init_central_db -> uv=2 + 5 rows intact + journals unique idx. Run pytest -v. Report pass/fail count + any spec ambiguity. Do NOT touch fact_store.py. Do NOT git push.
+codex
+I’ll inspect the existing test fixtures and schema APIs, then add only the requested factory/fixtures and `test_m2_schema.py`. I’ll run the focused tests and full `pytest -v`, without modifying `fact_store.py`.
+exec
+/bin/bash -lc 'rg -n "init_central|resolve|schema_version|pre-v2|FACT_INDEX_DB|project_registry|journals|goals|events|decisions|tasks" plugin' in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+plugin/plugin.yaml:3:description: "科研项目管理的事实真相源（Fact Layer）。每项目一个 fact.db（tasks/decisions/issues/experiments）+ 中央期刊画像库 journals。与 kanban 不同层级：kanban 管任务执行，fact 管事实记录。"
+plugin/__init__.py:5:  tasks / decisions / issues / experiments 业务事实
+plugin/__init__.py:6:- 中央 fact-index.db（~/.hermes/fact-index.db）存 journals（期刊画像，
+plugin/__init__.py:7:  跨项目共享）与 project_registry（项目注册/状态快照）
+plugin/__init__.py:14:  fact_decision_add / fact_decision_resolve
+plugin/__init__.py:15:  fact_issue_open / fact_issue_resolve
+plugin/__init__.py:52:def _resolve(args: Dict[str, Any], kw: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+plugin/__init__.py:56:    db_path = fs.resolve_project_db(project, cwd=cwd)
+plugin/__init__.py:95:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:106:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:112:    if table not in ("tasks", "decisions", "issues", "experiments", "meta"):
+plugin/__init__.py:113:        return _err(f"未知表: {table}（可用 tasks/decisions/issues/experiments/meta）")
+plugin/__init__.py:126:        fs.init_central_db()
+plugin/__init__.py:127:        rows = fs._rows(idx, "SELECT * FROM project_registry ORDER BY slug")
+plugin/__init__.py:132:        journals = fs._rows(idx, "SELECT id, name, abbrev, if_value, jcr_quartile FROM journals ORDER BY name")
+plugin/__init__.py:135:    return _ok(projects=rows, journals=journals, index_db=idx)
+plugin/__init__.py:142:    idx = fs.init_central_db()
+plugin/__init__.py:144:        rows = fs._rows(idx, "SELECT * FROM project_registry WHERE slug=?", (project.strip(),))
+plugin/__init__.py:171:        fs._exec(idx, "UPDATE project_registry SET db_path=?, updated_at=? WHERE slug=?",
+plugin/__init__.py:179:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:184:        fs.init_central_db()
+plugin/__init__.py:185:        rows = fs._rows(idx, "SELECT slug FROM project_registry WHERE db_path=?", (db_path,))
+plugin/__init__.py:187:            fs._exec(idx, "UPDATE project_registry SET status='archived', updated_at=? WHERE slug=?",
+plugin/__init__.py:198:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:210:            "INSERT INTO tasks(title, type, status, priority, notes) VALUES(?,?,?,?,?)",
+plugin/__init__.py:220:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:246:        fs._exec(db_path, f"UPDATE tasks SET {', '.join(sets)} WHERE id=?", tuple(params))
+plugin/__init__.py:254:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:267:            """INSERT INTO decisions(decision_key, title, status, summary, rationale, source_file)
+plugin/__init__.py:277:def _h_fact_decision_resolve(args: Dict[str, Any], **kw: Any) -> str:
+plugin/__init__.py:278:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:284:    status = (args.get("status") or "resolved").strip()
+plugin/__init__.py:288:            "UPDATE decisions SET status=?, updated_at=? WHERE decision_key=?",
+plugin/__init__.py:298:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:323:def _h_fact_issue_resolve(args: Dict[str, Any], **kw: Any) -> str:
+plugin/__init__.py:324:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:333:            "UPDATE issues SET status='resolved', resolved_at=?, updated_at=? WHERE issue_key=?",
+plugin/__init__.py:343:    db_path, err = _resolve(args, kw)
+plugin/__init__.py:379:        rows = fs.query_journals(filters, limit=limit)
+plugin/__init__.py:382:    return _ok(count=len(rows), journals=rows)
+plugin/__init__.py:432:            "fact_status", "查看单项目事实总览（tasks/decisions/issues/experiments 计数 + 最近动态）",
+plugin/__init__.py:438:             "table": {**_P_STR, "description": "tasks/decisions/issues/experiments/meta"},
+plugin/__init__.py:443:            "fact_index", "中央索引总览：所有注册项目 + journals 列表",
+plugin/__init__.py:481:            "fact_decision_resolve", "更新决策状态",
+plugin/__init__.py:483:             "status": {**_P_STR, "description": "active/superseded/resolved(默认 resolved)"}},
+plugin/__init__.py:495:            "fact_issue_resolve", "将问题标记为已解决",
+plugin/__init__.py:546:    "fact_decision_resolve": _h_fact_decision_resolve,
+plugin/__init__.py:548:    "fact_issue_resolve": _h_fact_issue_resolve,
+plugin/tests/test_m1.py:6:sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+plugin/tests/test_m1.py:14:    assert fs.resolve_project_db(str(project)) is None
+plugin/tests/test_m1.py:72:    fs.init_central_db()
+plugin/tests/test_m1.py:74:             "INSERT INTO project_registry(slug, db_path, status) VALUES(?,?,?)",
+plugin/tests/test_m1.py:83:    fs.init_central_db()
+plugin/tests/test_m1.py:93:             "INSERT INTO project_registry(slug, db_path, status) VALUES(?,?,?)",
+plugin/tests/test_m1.py:98:    assert fs.resolve_project_db("project") == str(actual)
+plugin/tests/test_m2_schema.py:20:    assert {"goals", "events"}.issubset(_tables(db))
+plugin/tests/test_m2_schema.py:29:        for table in ("tasks", "decisions", "issues", "experiments"):
+plugin/tests/test_m2_schema.py:31:    assert (project / "fact.db.pre-v2.bak").exists()
+plugin/tests/test_m2_schema.py:42:def test_t7_goals_status_check(make_project):
+plugin/tests/test_m2_schema.py:47:            conn.execute("INSERT INTO goals(title, status) VALUES('bad', 'xxx')")
+plugin/tests/test_m2_schema.py:60:            b.execute("INSERT INTO tasks(title) VALUES('from-b')")
+plugin/tests/test_m2_schema.py:90:    assert (project / "fact.db.pre-v2.bak").exists()
+plugin/tests/test_m2_schema.py:97:        conn.execute("INSERT INTO tasks(title) VALUES('legacy task')")
+plugin/tests/test_m2_schema.py:98:        conn.execute("INSERT INTO decisions(title) VALUES('legacy decision')")
+plugin/tests/test_m2_schema.py:100:        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 3
+plugin/tests/test_m2_schema.py:101:        assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 3
+plugin/tests/test_m2_schema.py:106:    db = fs.init_central_db()
+plugin/tests/test_m2_schema.py:109:        assert conn.execute("SELECT COUNT(*) FROM project_registry").fetchone()[0] == 5
+plugin/tests/test_m2_schema.py:110:        indexes = {r[1] for r in conn.execute("PRAGMA index_list(journals)")}
+plugin/tests/test_m2_schema.py:111:        assert "idx_journals_name" in indexes
+plugin/tests/test_m2_schema.py:112:        assert conn.execute("SELECT COUNT(*) FROM journals").fetchone()[0] == 1
+plugin/tests/conftest.py:11:    monkeypatch.setenv("FACT_INDEX_DB", str(path))
+plugin/tests/conftest.py:36:    mp.setenv("FACT_INDEX_DB", str(index_path))
+plugin/tests/conftest.py:55:            index_path = Path(os.environ["FACT_INDEX_DB"])
+plugin/tests/conftest.py:58:            conn.execute("CREATE TABLE journals (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+plugin/tests/conftest.py:59:            conn.execute("""CREATE TABLE project_registry (
+plugin/tests/conftest.py:65:                conn.execute("INSERT INTO project_registry(slug, db_path, name) VALUES(?,?,?)",
+plugin/tests/conftest.py:67:            conn.execute("INSERT INTO journals(name) VALUES('Duplicate Journal')")
+plugin/tests/conftest.py:68:            conn.execute("INSERT INTO journals(name) VALUES('Duplicate Journal')")
+plugin/tests/conftest.py:77:            CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+plugin/tests/conftest.py:81:            CREATE TABLE decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, decision_key TEXT UNIQUE,
+plugin/tests/conftest.py:86:                hypothesis TEXT, workaround TEXT, resolved_at TEXT, created_at TEXT DEFAULT (datetime('now')),
+plugin/tests/conftest.py:91:            INSERT INTO meta(key,value) VALUES ('schema_version','1');
+plugin/tests/conftest.py:96:                CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+plugin/tests/conftest.py:100:                CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id INTEGER, phase TEXT,
+plugin/tests/conftest.py:109:            for table, column in (("tasks", "title"), ("decisions", "title"), ("issues", "title"), ("experiments", "name")):
+plugin/fact_store.py:5:- Central index:    ~/.hermes/fact-index.db -- journals + project registry
+plugin/fact_store.py:8:``meta.schema_version`` value is retained only for compatibility.
+plugin/fact_store.py:53:    "tasks": """
+plugin/fact_store.py:54:        CREATE TABLE IF NOT EXISTS tasks (
+plugin/fact_store.py:66:    "decisions": """
+plugin/fact_store.py:67:        CREATE TABLE IF NOT EXISTS decisions (
+plugin/fact_store.py:88:            resolved_at TEXT,
+plugin/fact_store.py:108:    "goals": """
+plugin/fact_store.py:109:        CREATE TABLE IF NOT EXISTS goals (
+plugin/fact_store.py:124:    "events": """
+plugin/fact_store.py:125:        CREATE TABLE IF NOT EXISTS events (
+plugin/fact_store.py:138:    "CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status)",
+plugin/fact_store.py:139:    "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals(parent_goal_id)",
+plugin/fact_store.py:140:    "CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id)",
+plugin/fact_store.py:141:    "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
+plugin/fact_store.py:145:    "journals": """
+plugin/fact_store.py:146:        CREATE TABLE IF NOT EXISTS journals (
+plugin/fact_store.py:167:    "project_registry": """
+plugin/fact_store.py:168:        CREATE TABLE IF NOT EXISTS project_registry (
+plugin/fact_store.py:194:      1. FACT_INDEX_DB env override (tests / special deployments)
+plugin/fact_store.py:199:    override = os.environ.get("FACT_INDEX_DB")
+plugin/fact_store.py:202:    plugins_dir = Path(__file__).resolve().parent
+plugin/fact_store.py:295:    conn.execute(_PROJECT_TABLES["goals"])
+plugin/fact_store.py:296:    conn.execute(_PROJECT_TABLES["events"])
+plugin/fact_store.py:299:    _add_column_if_missing(conn, "tasks", "goal_id", "goal_id INTEGER")
+plugin/fact_store.py:307:        for table in ("tasks", "decisions", "issues", "experiments")
+plugin/fact_store.py:317:            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+plugin/fact_store.py:322:                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+plugin/fact_store.py:349:    backup_path = f"{db_path}.pre-v2.bak"
+plugin/fact_store.py:378:        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", ("schema_version", "1"))
+plugin/fact_store.py:387:    conn.execute("DELETE FROM journals WHERE id NOT IN (SELECT MIN(id) FROM journals GROUP BY name)")
+plugin/fact_store.py:388:    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+plugin/fact_store.py:389:    _add_column_if_missing(conn, "project_registry", "category", "category TEXT")
+plugin/fact_store.py:390:    _add_column_if_missing(conn, "project_registry", "archived_at", "archived_at TEXT")
+plugin/fact_store.py:399:        if "project_registry" in _table_names(conn):
+plugin/fact_store.py:404:            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+plugin/fact_store.py:412:def init_central_db() -> str:
+plugin/fact_store.py:427:    init_central_db()
+plugin/fact_store.py:430:        """INSERT INTO project_registry(slug, db_path, name, updated_at)
+plugin/fact_store.py:445:def resolve_project_db(project: str, cwd: str = "") -> Optional[str]:
+plugin/fact_store.py:458:            rows = _rows(idx_path, "SELECT status FROM project_registry WHERE db_path=?", (path,))
+plugin/fact_store.py:471:        rows = _rows(idx, "SELECT db_path, status FROM project_registry WHERE slug=?", (cand,))
+plugin/fact_store.py:488:    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+plugin/fact_store.py:494:    out["recent_tasks"] = _recent(db_path, "tasks")
+plugin/fact_store.py:495:    out["recent_decisions"] = _recent(db_path, "decisions")
+plugin/fact_store.py:503:    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+plugin/fact_store.py:517:    rows = _rows(idx, "SELECT slug FROM project_registry WHERE db_path=?", (db_path,))
+plugin/fact_store.py:519:        _exec(idx, "UPDATE project_registry SET last_activity_at=? WHERE slug=?",
+plugin/fact_store.py:526:    p = Path(project_dir).expanduser().resolve()
+plugin/fact_store.py:552:    db_path = init_central_db()
+plugin/fact_store.py:555:        raise ValueError("没有可写入的 journals 字段")
+plugin/fact_store.py:559:        raise ValueError("journals 必须有 name")
+plugin/fact_store.py:563:        f"INSERT OR IGNORE INTO journals({', '.join(fields)}) VALUES({placeholders})",
+plugin/fact_store.py:570:            f"UPDATE journals SET {upd_cols}, updated_at=? WHERE name=?",
+plugin/fact_store.py:573:    rows = _rows(db_path, "SELECT id FROM journals WHERE name=?", (name,))
+plugin/fact_store.py:577:def query_journals(filters: Dict[str, Any], limit: int = 20) -> List[Dict[str, Any]]:
+plugin/fact_store.py:587:    sql = "SELECT * FROM journals"
+plugin/tests/test_fact_store.py:16:    init_central_db,
+plugin/tests/test_fact_store.py:18:    resolve_project_db,
+plugin/tests/test_fact_store.py:23:    query_journals,
+plugin/tests/test_fact_store.py:39:        self._old_fact_index = os.environ.get("FACT_INDEX_DB")
+plugin/tests/test_fact_store.py:41:        os.environ["FACT_INDEX_DB"] = self._test_index_db
+plugin/tests/test_fact_store.py:47:            os.environ.pop("FACT_INDEX_DB", None)
+plugin/tests/test_fact_store.py:49:            os.environ["FACT_INDEX_DB"] = self._old_fact_index
+plugin/tests/test_fact_store.py:75:        expected_tables = ["decisions", "experiments", "issues", "meta", "tasks"]
+plugin/tests/test_fact_store.py:82:    def test_init_central_db(self):
+plugin/tests/test_fact_store.py:84:        db_path = init_central_db()
+plugin/tests/test_fact_store.py:95:        self.assertIn("journals", tables)
+plugin/tests/test_fact_store.py:96:        self.assertIn("project_registry", tables)
+plugin/tests/test_fact_store.py:109:        rows = _rows(idx, "SELECT * FROM project_registry WHERE slug=?", (slug,))
+plugin/tests/test_fact_store.py:114:    def test_resolve_project_db_by_path(self):
+plugin/tests/test_fact_store.py:116:        slug = "resolve-test"
+plugin/tests/test_fact_store.py:120:        resolved = resolve_project_db(str(self.project_dir))
+plugin/tests/test_fact_store.py:121:        self.assertEqual(resolved, db_path)
+plugin/tests/test_fact_store.py:123:    def test_resolve_project_db_by_slug(self):
+plugin/tests/test_fact_store.py:129:        resolved = resolve_project_db(slug)
+plugin/tests/test_fact_store.py:130:        self.assertEqual(resolved, db_path)
+plugin/tests/test_fact_store.py:132:    def test_resolve_project_db_not_found(self):
+plugin/tests/test_fact_store.py:134:        result = resolve_project_db("nonexistent-slug-xyz")
+plugin/tests/test_fact_store.py:142:        _exec(db_path, "INSERT INTO tasks(title, status) VALUES(?,?)", ("Test task", "todo"))
+plugin/tests/test_fact_store.py:143:        _exec(db_path, "INSERT INTO decisions(title) VALUES(?)", ("Test decision",))
+plugin/tests/test_fact_store.py:148:        self.assertIn("tasks", status)
+plugin/tests/test_fact_store.py:149:        self.assertIn("decisions", status)
+plugin/tests/test_fact_store.py:152:        self.assertIn("recent_tasks", status)
+plugin/tests/test_fact_store.py:155:        self.assertEqual(status["tasks"], 1)
+plugin/tests/test_fact_store.py:156:        self.assertEqual(status["decisions"], 1)
+plugin/tests/test_fact_store.py:174:        init_central_db()
+plugin/tests/test_fact_store.py:178:        _exec(idx, "DELETE FROM journals WHERE name='Test Journal'")
+plugin/tests/test_fact_store.py:195:        rows = _rows(idx, "SELECT * FROM journals WHERE name=?", ("Test Journal",))
+plugin/tests/test_fact_store.py:200:    def test_query_journals(self):
+plugin/tests/test_fact_store.py:201:        """Test querying journals with filters."""
+plugin/tests/test_fact_store.py:202:        init_central_db()
+plugin/tests/test_fact_store.py:210:        results = query_journals({"jcr_quartile": "Q1"}, limit=10)
+plugin/tests/test_fact_store.py:214:        results = query_journals({"name": "Journal"}, limit=10)
+plugin/tests/test_fact_store.py:227:        rows = _rows(idx, "SELECT last_activity_at FROM project_registry WHERE slug=?", (slug,))
+
+exec
+/bin/bash -lc "sed -n '1,280p' plugin/fact_store.py" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+"""fact-infra: SQLite storage layer for the fact infrastructure plugin.
+
+Layout (per DESIGN.md):
+- Project fact.db:  <project_dir>/fact.db   -- per-project source of truth
+- Central index:    ~/.hermes/fact-index.db -- journals + project registry
+
+Schema v2. ``PRAGMA user_version`` is the migration authority; the historical
+``meta.schema_version`` value is retained only for compatibility.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCHEMA_VERSION = 2
+
+PHASE_TEMPLATES = {
+    "engineering": ["建档", "git", "产品设计", "技术方案", "迭代生成", "验证"],
+    "paper": ["选题", "检索", "大纲", "初稿", "投稿", "修回", "发表"],
+    "review": ["选题", "检索", "综合大纲", "撰写", "定稿"],
+    "revision": ["意见分析", "补实验", "写作", "提交"],
+    "grant": ["方向确定", "本子撰写", "形式审查", "函评", "会评", "提交"],
+    "patent": ["交底", "撰写", "提交", "答复"],
+    "clinical": ["建档", "方案", "迭代生成", "验证"],
+    "infra": ["建档", "方案", "迭代生成", "验证"],
+}
+
+
+class MigrationError(RuntimeError):
+    """Raised when a schema migration cannot complete atomically."""
+
+
+class ArchivedProjectPath(str):
+    """Marker returned when a registry entry points to an archived project."""
+
+# ---------------------------------------------------------------------------
+# Schema DDL
+# ---------------------------------------------------------------------------
+
+_PROJECT_TABLES = {
+    "meta": """
+        CREATE TABLE IF NOT EXISTS meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """,
+    "tasks": """
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            type TEXT DEFAULT 'task',
+            status TEXT DEFAULT 'todo',
+            priority TEXT DEFAULT 'medium',
+            notes TEXT,
+            completed_at TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "decisions": """
+        CREATE TABLE IF NOT EXISTS decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            decision_key TEXT UNIQUE,
+            title TEXT NOT NULL,
+            status TEXT DEFAULT 'active',
+            summary TEXT,
+            rationale TEXT,
+            source_file TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "issues": """
+        CREATE TABLE IF NOT EXISTS issues (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            issue_key TEXT UNIQUE,
+            title TEXT NOT NULL,
+            status TEXT DEFAULT 'open',
+            severity TEXT DEFAULT 'medium',
+            hypothesis TEXT,
+            workaround TEXT,
+            resolved_at TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "experiments": """
+        CREATE TABLE IF NOT EXISTS experiments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            issue_key TEXT,
+            name TEXT NOT NULL,
+            input_config TEXT,
+            expected_result TEXT,
+            actual_result TEXT,
+            verdict TEXT DEFAULT 'pending',
+            run_at TEXT,
+            notes TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "goals": """
+        CREATE TABLE IF NOT EXISTS goals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            done_criteria TEXT,
+            status TEXT NOT NULL DEFAULT 'active'
+                   CHECK (status IN ('active','done','abandoned')),
+            parent_goal_id INTEGER,
+            phase TEXT,
+            origin TEXT NOT NULL DEFAULT 'normal'
+                   CHECK (origin IN ('normal','backfilled')),
+            position INTEGER,
+            created_at TEXT DEFAULT (datetime('now')),
+            completed_at TEXT
+        )
+    """,
+    "events": """
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            goal_id INTEGER,
+            phase TEXT,
+            text TEXT NOT NULL,
+            refs TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+}
+
+_PROJECT_V2_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status)",
+    "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals(parent_goal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
+)
+
+_CENTRAL_TABLES = {
+    "journals": """
+        CREATE TABLE IF NOT EXISTS journals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            publisher TEXT, abbrev TEXT, issn TEXT,
+            if_year TEXT, if_value TEXT, jcr_quartile TEXT,
+            abstract_format TEXT, abstract_max_words INTEGER,
+            abstract_required_headers TEXT,
+            imrd_required INTEGER, prisma_abstract_recommended INTEGER,
+            reporting_checklist_required INTEGER,
+            detailed_search_strategies_required INTEGER,
+            word_limit_main INTEGER, word_over_limit_fee INTEGER,
+            registration_recommended TEXT, narrative_review_policy TEXT,
+            manuscript_structure TEXT, title_format_recommendation TEXT,
+            keywords_count_min INTEGER, keywords_count_max INTEGER,
+            mesh_keywords_recommended INTEGER,
+            submission_url TEXT, source_url TEXT,
+            notes TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        )
+    """,
+    "project_registry": """
+        CREATE TABLE IF NOT EXISTS project_registry (
+            slug TEXT PRIMARY KEY,
+            db_path TEXT NOT NULL,
+            name TEXT,
+            status TEXT DEFAULT 'active',
+            summary TEXT,
+            target_journal TEXT,
+            last_activity_at TEXT,
+            updated_at TEXT,
+            category TEXT,
+            archived_at TEXT
+        )
+    """,
+}
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+
+def central_db_path() -> str:
+    """The central fact-index lives at the *global* Hermes home (shared across
+    profiles): <real HOME>/.hermes/fact-index.db. Journals and the project
+    registry are profile-independent reference data.
+
+    Resolution order:
+      1. FACT_INDEX_DB env override (tests / special deployments)
+      2. nearest ancestor directory named `.hermes` (works for both the
+         installed layout ~/.hermes/plugins/fact-infra and other layouts)
+      3. fallback: Path.home()/.hermes/fact-index.db
+    """
+    override = os.environ.get("FACT_INDEX_DB")
+    if override:
+        return override
+    plugins_dir = Path(__file__).resolve().parent
+    for anc in plugins_dir.parents:
+        if anc.name == ".hermes":
+            return str(anc / "fact-index.db")
+    return str(Path.home() / ".hermes" / "fact-index.db")
+
+
+def project_db_path(project_dir: str) -> str:
+    return str(Path(project_dir).expanduser() / "fact.db")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Connection helpers
+# ---------------------------------------------------------------------------
+
+_local = threading.local()
+
+
+def _get_conn(db_path: str) -> sqlite3.Connection:
+    """Thread-local connection per db path (plugins can be called concurrently
+    across sessions)."""
+    key = db_path
+    conn = getattr(_local, key, None)
+    if conn is None:
+        if not os.path.exists(db_path):
+            raise FileNotFoundError(f"fact.db 不存在: {db_path}")
+        if os.path.getsize(db_path) == 0:
+            raise ValueError(f"fact.db 是空文件（0 字节），无法读取: {db_path}")
+        # 注意：此处不做任何 mkdir/建库——_get_conn 只打开已存在的库（M1 P8 治本）
+        # timeout 参数即 busy_timeout，写锁冲突等待上限 30s。
+        conn = sqlite3.connect(db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        # Enable WAL mode for better concurrent write safety
+        conn.execute("PRAGMA journal_mode=WAL")
+        setattr(_local, key, conn)
+    return conn
+
+
+def _exec(db_path: str, sql: str, params: tuple = ()) -> None:
+    conn = _get_conn(db_path)
+    conn.execute(sql, params)
+    conn.commit()
+
+
+def _rows(db_path: str, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
+    cur = _get_conn(db_path).execute(sql, params)
+    return [dict(r) for r in cur.fetchall()]
+
+
+# ---------------------------------------------------------------------------
+# Init / schema
+# ---------------------------------------------------------------------------
+
+
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    return {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+
+
+def _read_user_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _set_user_version(conn: sqlite3.Connection, version: int) -> None:
+    conn.execute(f"PRAGMA user_version = {version}")
+
+
+def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
+
+exec
+/bin/bash -lc "sed -n '1,240p' plugin/tests/conftest.py && printf '\\n--- tests ---\\n' && rg --files plugin/tests" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+import os
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture
+def fact_index_db(monkeypatch, tmp_path):
+    path = tmp_path / "index" / "fact-index.db"
+    monkeypatch.setenv("FACT_INDEX_DB", str(path))
+    monkeypatch.setenv("FACT_PROJECTS_ROOT", str(tmp_path))
+    return path
+
+
+@pytest.fixture
+def project_factory(tmp_path):
+    def make(slug="test-project", *, with_db=True):
+        project_dir = tmp_path / slug
+        project_dir.mkdir()
+        if with_db:
+            db_path = project_dir / "fact.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE marker (id INTEGER)")
+            conn.commit()
+            conn.close()
+        return project_dir
+    return make
+
+
+@pytest.fixture(scope="session", autouse=True)
+def session_fact_index_db(tmp_path_factory):
+    """Keep all tests' central index isolated from the user's real home."""
+    mp = pytest.MonkeyPatch()
+    index_path = tmp_path_factory.mktemp("fact-index") / "fact-index.db"
+    mp.setenv("FACT_INDEX_DB", str(index_path))
+    yield index_path
+    mp.undo()
+
+
+@pytest.fixture
+def make_project(tmp_path):
+    """Create a project/index database in one of the migration test shapes."""
+    def make(slug, shape):
+        project_dir = tmp_path / slug
+        project_dir.mkdir()
+        db_path = project_dir / "fact.db"
+
+        if shape == "empty":
+            return project_dir
+        if shape == "zero-bytes":
+            db_path.touch()
+            return project_dir
+        if shape == "legacy-central":
+            index_path = Path(os.environ["FACT_INDEX_DB"])
+            index_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(index_path)
+            conn.execute("CREATE TABLE journals (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+            conn.execute("""CREATE TABLE project_registry (
+                slug TEXT PRIMARY KEY, db_path TEXT NOT NULL, name TEXT,
+                status TEXT DEFAULT 'active', summary TEXT, target_journal TEXT,
+                last_activity_at TEXT, updated_at TEXT
+            )""")
+            for i in range(5):
+                conn.execute("INSERT INTO project_registry(slug, db_path, name) VALUES(?,?,?)",
+                             (f"legacy-{i}", str(project_dir / f"p{i}" / "fact.db"), f"Legacy {i}"))
+            conn.execute("INSERT INTO journals(name) VALUES('Duplicate Journal')")
+            conn.execute("INSERT INTO journals(name) VALUES('Duplicate Journal')")
+            conn.commit()
+            conn.close()
+            return project_dir
+
+        conn = sqlite3.connect(db_path)
+        # Historical project schema (v1), with optional old experiments shape.
+        conn.executescript("""
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                type TEXT DEFAULT 'task', status TEXT DEFAULT 'todo', priority TEXT DEFAULT 'medium',
+                notes TEXT, completed_at TEXT, created_at TEXT DEFAULT (datetime('now')),
+                updated_at TEXT DEFAULT (datetime('now')));
+            CREATE TABLE decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, decision_key TEXT UNIQUE,
+                title TEXT NOT NULL, status TEXT DEFAULT 'active', summary TEXT, rationale TEXT,
+                source_file TEXT, created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')));
+            CREATE TABLE issues (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_key TEXT UNIQUE,
+                title TEXT NOT NULL, status TEXT DEFAULT 'open', severity TEXT DEFAULT 'medium',
+                hypothesis TEXT, workaround TEXT, resolved_at TEXT, created_at TEXT DEFAULT (datetime('now')),
+                updated_at TEXT DEFAULT (datetime('now')));
+            CREATE TABLE experiments (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_key TEXT,
+                name TEXT NOT NULL, input_config TEXT, expected_result TEXT, actual_result TEXT,
+                verdict TEXT DEFAULT 'pending', run_at TEXT, notes TEXT, created_at TEXT DEFAULT (datetime('now')));
+            INSERT INTO meta(key,value) VALUES ('schema_version','1');
+        """)
+        if shape == "v2":
+            conn.execute("ALTER TABLE experiments ADD COLUMN updated_at TEXT DEFAULT (datetime('now'))")
+            conn.executescript("""
+                CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                    done_criteria TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','done','abandoned')),
+                    parent_goal_id INTEGER, phase TEXT, origin TEXT NOT NULL DEFAULT 'normal' CHECK(origin IN ('normal','backfilled')),
+                    position INTEGER, created_at TEXT DEFAULT (datetime('now')), completed_at TEXT);
+                CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id INTEGER, phase TEXT,
+                    text TEXT NOT NULL, refs TEXT, created_at TEXT DEFAULT (datetime('now')),
+                    updated_at TEXT DEFAULT (datetime('now')));
+            """)
+            conn.execute("PRAGMA user_version=2")
+        elif shape not in ("v1", "legacy-exp"):
+            conn.close()
+            raise ValueError(f"unknown project shape: {shape}")
+        if shape in ("v1", "v2", "legacy-exp"):
+            for table, column in (("tasks", "title"), ("decisions", "title"), ("issues", "title"), ("experiments", "name")):
+                for i in range(2):
+                    conn.execute(f"INSERT INTO {table}({column}) VALUES(?)", (f"{table}-{i}",))
+        conn.commit()
+        conn.close()
+        return project_dir
+
+    return make
+
+--- tests ---
+plugin/tests/test_m2_schema.py
+plugin/tests/__init__.py
+plugin/tests/test_m1.py
+plugin/tests/conftest.py
+plugin/tests/test_fact_store.py
+
+codex
+The repository already contains a partial `make_project` fixture and `test_m2_schema.py`; I’m checking them against the exact requested shapes and test semantics before patching. Several details currently diverge, including row counts and legacy central setup.
+exec
+/bin/bash -lc 'git status --short' in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+ M docs/codex-A2-run-20260831.log
+ M plugin/fact_store.py
+ M plugin/tests/conftest.py
+?? docs/codex-A3-run-20260831.log
+?? plugin/tests/test_m2_schema.py
+
+exec
+/bin/bash -lc 'cat plugin/tests/test_m2_schema.py' in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+import sqlite3
+import threading
+import time
+
+import pytest
+
+from plugin import fact_store as fs
+
+
+def _tables(db_path):
+    with sqlite3.connect(db_path) as conn:
+        return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def test_t1_fresh_init_has_v2_tables(make_project):
+    project = make_project("fresh", "empty")
+    db = fs.init_project_db(str(project), "fresh")
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert {"goals", "events"}.issubset(_tables(db))
+
+
+def test_t2_v1_auto_migrates_and_preserves_counts(make_project):
+    project = make_project("v1", "v1")
+    db = project / "fact.db"
+    fs.init_project_db(str(project), "v1")
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        for table in ("tasks", "decisions", "issues", "experiments"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 2
+    assert (project / "fact.db.pre-v2.bak").exists()
+
+
+def test_t3_legacy_experiment_migration_adds_updated_at(make_project):
+    project = make_project("legacy-exp", "legacy-exp")
+    fs.init_project_db(str(project), "legacy-exp")
+    with sqlite3.connect(project / "fact.db") as conn:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(experiments)")}
+    assert "updated_at" in columns
+
+
+def test_t7_goals_status_check(make_project):
+    project = make_project("checks", "v2")
+    db = fs.init_project_db(str(project), "checks")
+    with sqlite3.connect(db) as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO goals(title, status) VALUES('bad', 'xxx')")
+
+
+def test_t8_concurrent_writes_wait_then_succeed(make_project):
+    project = make_project("concurrent", "v2")
+    db = fs.init_project_db(str(project), "concurrent")
+    a = sqlite3.connect(db, timeout=3, check_same_thread=False)
+    b_result = {}
+    a.execute("BEGIN IMMEDIATE")
+
+    def writer():
+        b = sqlite3.connect(db, timeout=3)
+        try:
+            b.execute("INSERT INTO tasks(title) VALUES('from-b')")
+            b.commit()
+            b_result["ok"] = True
+        except Exception as exc:  # pragma: no cover - assertion reports details
+            b_result["error"] = exc
+        finally:
+            b.close()
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    time.sleep(0.25)
+    a.commit()
+    thread.join(timeout=5)
+    a.close()
+    assert not thread.is_alive()
+    assert b_result.get("ok"), b_result.get("error")
+
+
+def test_t11_failed_migration_rolls_back_and_keeps_backup(make_project, monkeypatch):
+    project = make_project("broken", "v1")
+    db = project / "fact.db"
+
+    def fail(_conn):
+        raise fs.MigrationError("forced failure")
+
+    monkeypatch.setattr(fs, "_step_1_1_to_2", fail)
+    with pytest.raises(fs.MigrationError):
+        fs.init_project_db(str(project), "broken")
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert (project / "fact.db.pre-v2.bak").exists()
+
+
+def test_t15_v2_is_usable_by_v1_style_code(make_project):
+    project = make_project("compat", "v2")
+    db = fs.init_project_db(str(project), "compat")
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO tasks(title) VALUES('legacy task')")
+        conn.execute("INSERT INTO decisions(title) VALUES('legacy decision')")
+        conn.commit()
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 3
+
+
+def test_t16_central_legacy_migration_preserves_registry(make_project):
+    make_project("central", "legacy-central")
+    db = fs.init_central_db()
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM project_registry").fetchone()[0] == 5
+        indexes = {r[1] for r in conn.execute("PRAGMA index_list(journals)")}
+        assert "idx_journals_name" in indexes
+        assert conn.execute("SELECT COUNT(*) FROM journals").fetchone()[0] == 1
+
+exec
+/bin/bash -lc "sed -n '260,470p' plugin/fact_store.py" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    return {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+
+
+def _read_user_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _set_user_version(conn: sqlite3.Connection, version: int) -> None:
+    conn.execute(f"PRAGMA user_version = {version}")
+
+
+def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
+def _create_project_v2(conn: sqlite3.Connection) -> None:
+    for ddl in _PROJECT_TABLES.values():
+        conn.execute(ddl)
+    for ddl in _PROJECT_V2_INDEXES:
+        conn.execute(ddl)
+
+
+def _step_1_to_1_1(conn: sqlite3.Connection) -> None:
+    _add_column_if_missing(
+        conn, "experiments", "updated_at", "updated_at TEXT DEFAULT (datetime('now'))"
+    )
+
+
+def _step_1_1_to_2(conn: sqlite3.Connection) -> None:
+    conn.execute(_PROJECT_TABLES["goals"])
+    conn.execute(_PROJECT_TABLES["events"])
+    for ddl in _PROJECT_V2_INDEXES:
+        conn.execute(ddl)
+    _add_column_if_missing(conn, "tasks", "goal_id", "goal_id INTEGER")
+    _add_column_if_missing(conn, "issues", "goal_id", "goal_id INTEGER")
+    _add_column_if_missing(conn, "experiments", "goal_id", "goal_id INTEGER")
+
+
+def _project_row_counts(conn: sqlite3.Connection) -> Dict[str, int]:
+    return {
+        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        for table in ("tasks", "decisions", "issues", "experiments")
+    }
+
+
+def _migrate_v2_project(conn: sqlite3.Connection, db_path: str) -> None:
+    """Converge a project database to v2 in one transaction."""
+    uv = _read_user_version(conn)
+    tables = _table_names(conn)
+    if uv == 0:
+        if "meta" in tables:
+            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            if row and row[0] is not None:
+                try:
+                    uv = int(row[0])
+                except ValueError as exc:
+                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    _set_user_version(conn, uv)
+                    conn.commit()
+                except sqlite3.Error as exc:
+                    conn.rollback()
+                    raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+            elif tables == {"meta"}:
+                uv = 0
+            else:
+                raise MigrationError("无法确定项目库 schema 版本")
+        elif not tables:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _create_project_v2(conn)
+                _set_user_version(conn, SCHEMA_VERSION)
+                conn.commit()
+                return
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise MigrationError(f"schema 迁移失败: {exc}") from exc
+    if uv >= SCHEMA_VERSION:
+        return
+    if uv != 1:
+        raise MigrationError(f"未知 schema 版本: {uv}")
+
+    backup_path = f"{db_path}.pre-v2.bak"
+    if not os.path.exists(backup_path):
+        try:
+            shutil.copy2(db_path, backup_path)
+        except OSError as exc:
+            raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        before = _project_row_counts(conn)
+        _step_1_to_1_1(conn)
+        _step_1_1_to_2(conn)
+        if _project_row_counts(conn) != before:
+            raise MigrationError("迁移前后核心表行数不一致")
+        _set_user_version(conn, SCHEMA_VERSION)
+        conn.commit()
+    except (sqlite3.Error, MigrationError) as exc:
+        conn.rollback()
+        if isinstance(exc, MigrationError):
+            raise
+        raise MigrationError(f"schema 迁移失败: {exc}") from exc
+
+
+def init_project_db(project_dir: str, slug: str) -> str:
+    """Create (if missing) the per-project fact.db and return its path."""
+    db_path = project_db_path(project_dir)
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        _migrate_v2_project(conn, db_path)
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", ("schema_version", "1"))
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", ("slug", slug))
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def _step_central_1_to_2(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM journals WHERE id NOT IN (SELECT MIN(id) FROM journals GROUP BY name)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+    _add_column_if_missing(conn, "project_registry", "category", "category TEXT")
+    _add_column_if_missing(conn, "project_registry", "archived_at", "archived_at TEXT")
+
+
+def _migrate_v2_central(conn: sqlite3.Connection) -> None:
+    uv = _read_user_version(conn)
+    if uv >= SCHEMA_VERSION:
+        return
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if "project_registry" in _table_names(conn):
+            _step_central_1_to_2(conn)
+        else:
+            for ddl in _CENTRAL_TABLES.values():
+                conn.execute(ddl)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_journals_name ON journals(name)")
+        _set_user_version(conn, SCHEMA_VERSION)
+        conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise MigrationError(f"中央索引 schema 迁移失败: {exc}") from exc
+
+
+def init_central_db() -> str:
+    """Create (if missing) the central fact-index.db and return its path."""
+    db_path = central_db_path()
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        _migrate_v2_central(conn)
+    finally:
+        conn.close()
+    return db_path
+
+
+def ensure_project(project_dir: str, slug: str, name: str = "") -> str:
+    """Idempotent project init + registry upsert. Returns db path."""
+    db_path = init_project_db(project_dir, slug)
+    init_central_db()
+    _exec(
+        central_db_path(),
+        """INSERT INTO project_registry(slug, db_path, name, updated_at)
+           VALUES(?,?,?,?)
+           ON CONFLICT(slug) DO UPDATE SET db_path=excluded.db_path,
+                                            name=excluded.name,
+                                            updated_at=excluded.updated_at""",
+        (slug, db_path, name or slug, now_iso()),
+    )
+    return db_path
+
+
+# ---------------------------------------------------------------------------
+# Project resolution
+# ---------------------------------------------------------------------------
+
+
+def resolve_project_db(project: str, cwd: str = "") -> Optional[str]:
+    """Resolve a `project` argument to a fact.db path.
+
+    Accepts, in order:
+      1. a directory path (…/<slug>/…) that exists / has fact.db
+      2. a slug registered in the central index
+      3. cwd if it already contains a fact.db
+    Returns None when unresolvable.
+    """
+    cand = project.strip() if project else ""
+    def _with_archive_status(path: str) -> str:
+        idx_path = central_db_path()
+        if os.path.exists(idx_path):
+            rows = _rows(idx_path, "SELECT status FROM project_registry WHERE db_path=?", (path,))
+            if rows and rows[0].get("status") == "archived":
+                return ArchivedProjectPath(path)
+        return path
+    if not cand:
+        if cwd and (Path(cwd) / "fact.db").exists():
+            return _with_archive_status(str(Path(cwd) / "fact.db"))
+        return None
+    p = Path(cand).expanduser()
+    if (p / "fact.db").exists():
+        return _with_archive_status(str(p / "fact.db"))
+    idx = central_db_path()
+    if os.path.exists(idx):
+
+exec
+/bin/bash -lc "sed -n '470,530p' plugin/fact_store.py && sed -n '1,120p' plugin/tests/test_m1.py" in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+    if os.path.exists(idx):
+        rows = _rows(idx, "SELECT db_path, status FROM project_registry WHERE slug=?", (cand,))
+        if rows and os.path.exists(rows[0]["db_path"]):
+            path = rows[0]["db_path"]
+            if rows[0].get("status") == "archived":
+                return ArchivedProjectPath(path)
+            return path
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+
+def status_of(db_path: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    # Whitelist tables to prevent SQL injection
+    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+    for table in allowed_tables:
+        try:
+            out[table] = _rows(db_path, f"SELECT COUNT(*) AS n FROM {table}")[0]["n"]
+        except sqlite3.Error:
+            out[table] = 0
+    out["recent_tasks"] = _recent(db_path, "tasks")
+    out["recent_decisions"] = _recent(db_path, "decisions")
+    out["recent_issues"] = _recent(db_path, "issues")
+    out["recent_experiments"] = _recent(db_path, "experiments")
+    return out
+
+
+def _recent(db_path: str, table: str, limit: int = 5) -> List[Dict[str, Any]]:
+    # Whitelist tables to prevent SQL injection
+    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+    if table not in allowed_tables:
+        return []
+    order_col = "updated_at" if table != "experiments" else "updated_at"
+    try:
+        return _rows(db_path, f"SELECT * FROM {table} ORDER BY {order_col} DESC LIMIT ?", (limit,))
+    except sqlite3.Error:
+        return []
+
+
+def touch_activity(db_path: str) -> None:
+    idx = central_db_path()
+    if not os.path.exists(idx):
+        return
+    rows = _rows(idx, "SELECT slug FROM project_registry WHERE db_path=?", (db_path,))
+    if rows:
+        _exec(idx, "UPDATE project_registry SET last_activity_at=? WHERE slug=?",
+              (now_iso(), rows[0]["slug"]))
+
+
+def validate_project_dir(project_dir: str) -> Tuple[Optional[str], Optional[str]]:
+    """Ensure the target dir exists and is a directory. Returns (db_path,
+    error)."""
+    p = Path(project_dir).expanduser().resolve()
+    if not p.exists():
+        return None, f"目录不存在: {project_dir}"
+    if not p.is_dir():
+        return None, f"不是目录: {project_dir}"
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from plugin import _h_fact_index, _h_fact_rebind, _h_fact_status
+from plugin import fact_store as fs
+
+
+def test_t4_directory_without_db_returns_none_without_creating_file(tmp_path, fact_index_db):
+    project = tmp_path / "empty"
+    project.mkdir()
+    assert fs.resolve_project_db(str(project)) is None
+    assert not (project / "fact.db").exists()
+    payload = json.loads(_h_fact_status({"project": str(project)}))
+    assert "目录存在但无 fact.db" in payload["error"]
+    # P8 治本核心断言：handler 报错后也不得静默建库
+    assert not (project / "fact.db").exists(), "fact_status 不应创建 fact.db"
+
+
+def test_t8_concurrent_write_waits_for_lock(tmp_path, fact_index_db):
+    """双连接写冲突：B 在 timeout=30 的 busy_timeout 保护下等待 A 释放后成功（R3 修正案）。"""
+    import threading
+    import time
+
+    project = tmp_path / "concurrent"
+    project.mkdir()
+    db = project / "fact.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
+    conn.close()
+
+    conn_a = sqlite3.connect(str(db), timeout=3)
+    conn_a.execute("BEGIN IMMEDIATE")  # A 持写锁
+    result = {}
+
+    def writer_b():
+        b = sqlite3.connect(str(db), timeout=3)
+        t0 = time.time()
+        try:
+            b.execute("INSERT INTO meta(key, value) VALUES('b', '1')")
+            b.commit()
+            result["b"] = f"ok after {time.time() - t0:.2f}s"
+        except sqlite3.OperationalError as exc:
+            result["b"] = f"error: {exc}"
+        finally:
+            b.close()
+
+    t = threading.Thread(target=writer_b)
+    t.start()
+    time.sleep(0.5)  # 确保 B 已进入锁等待
+    conn_a.commit()  # A 释放锁
+    t.join(timeout=5)
+    conn_a.close()
+    assert result["b"].startswith("ok"), f"B 应等待 A 释放后写入成功，实际: {result['b']}"
+
+
+def test_t5_zero_byte_db_is_rejected(tmp_path, fact_index_db):
+    db = tmp_path / "fact.db"
+    db.touch()
+    try:
+        fs._get_conn(str(db))
+    except ValueError as exc:
+        assert "0 字节" in str(exc)
+    else:
+        raise AssertionError("zero-byte DB was accepted")
+
+
+def test_t12_index_marks_missing_path(tmp_path, fact_index_db):
+    fs.init_central_db()
+    fs._exec(str(fact_index_db),
+             "INSERT INTO project_registry(slug, db_path, status) VALUES(?,?,?)",
+             ("lost", str(tmp_path / "missing" / "fact.db"), "active"))
+    payload = json.loads(_h_fact_index({}))
+    row = next(r for r in payload["projects"] if r["slug"] == "lost")
+    assert row["path_ok"] is False
+    assert "fact_rebind" in row["提示"]
+
+
+def test_t13_rebind_repairs_dead_path(tmp_path, fact_index_db):
+    fs.init_central_db()
+    root = tmp_path / "project"
+    root.mkdir()
+    actual = root / "nested" / "fact.db"
+    actual.parent.mkdir()
+    conn = sqlite3.connect(actual)
+    conn.execute("CREATE TABLE marker (id INTEGER)")
+    conn.commit()
+    conn.close()
+    fs._exec(str(fact_index_db),
+             "INSERT INTO project_registry(slug, db_path, status) VALUES(?,?,?)",
+             ("project", str(root / "old" / "fact.db"), "active"))
+    payload = json.loads(_h_fact_rebind({"project": "project"}))
+    assert payload["ok"] is True
+    assert payload["after"] == str(actual)
+    assert fs.resolve_project_db("project") == str(actual)
+
+exec
+/bin/bash -lc 'git diff -- plugin/tests/conftest.py plugin/tests/test_m2_schema.py' in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+diff --git a/plugin/tests/conftest.py b/plugin/tests/conftest.py
+index e0f045d..41c09cd 100644
+--- a/plugin/tests/conftest.py
++++ b/plugin/tests/conftest.py
+@@ -26,3 +26,91 @@ def project_factory(tmp_path):
+             conn.close()
+         return project_dir
+     return make
++
++
++@pytest.fixture(scope="session", autouse=True)
++def session_fact_index_db(tmp_path_factory):
++    """Keep all tests' central index isolated from the user's real home."""
++    mp = pytest.MonkeyPatch()
++    index_path = tmp_path_factory.mktemp("fact-index") / "fact-index.db"
++    mp.setenv("FACT_INDEX_DB", str(index_path))
++    yield index_path
++    mp.undo()
++
++
++@pytest.fixture
++def make_project(tmp_path):
++    """Create a project/index database in one of the migration test shapes."""
++    def make(slug, shape):
++        project_dir = tmp_path / slug
++        project_dir.mkdir()
++        db_path = project_dir / "fact.db"
++
++        if shape == "empty":
++            return project_dir
++        if shape == "zero-bytes":
++            db_path.touch()
++            return project_dir
++        if shape == "legacy-central":
++            index_path = Path(os.environ["FACT_INDEX_DB"])
++            index_path.parent.mkdir(parents=True, exist_ok=True)
++            conn = sqlite3.connect(index_path)
++            conn.execute("CREATE TABLE journals (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
++            conn.execute("""CREATE TABLE project_registry (
++                slug TEXT PRIMARY KEY, db_path TEXT NOT NULL, name TEXT,
++                status TEXT DEFAULT 'active', summary TEXT, target_journal TEXT,
++                last_activity_at TEXT, updated_at TEXT
++            )""")
++            for i in range(5):
++                conn.execute("INSERT INTO project_registry(slug, db_path, name) VALUES(?,?,?)",
++                             (f"legacy-{i}", str(project_dir / f"p{i}" / "fact.db"), f"Legacy {i}"))
++            conn.execute("INSERT INTO journals(name) VALUES('Duplicate Journal')")
++            conn.execute("INSERT INTO journals(name) VALUES('Duplicate Journal')")
++            conn.commit()
++            conn.close()
++            return project_dir
++
++        conn = sqlite3.connect(db_path)
++        # Historical project schema (v1), with optional old experiments shape.
++        conn.executescript("""
++            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
++            CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
++                type TEXT DEFAULT 'task', status TEXT DEFAULT 'todo', priority TEXT DEFAULT 'medium',
++                notes TEXT, completed_at TEXT, created_at TEXT DEFAULT (datetime('now')),
++                updated_at TEXT DEFAULT (datetime('now')));
++            CREATE TABLE decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, decision_key TEXT UNIQUE,
++                title TEXT NOT NULL, status TEXT DEFAULT 'active', summary TEXT, rationale TEXT,
++                source_file TEXT, created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')));
++            CREATE TABLE issues (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_key TEXT UNIQUE,
++                title TEXT NOT NULL, status TEXT DEFAULT 'open', severity TEXT DEFAULT 'medium',
++                hypothesis TEXT, workaround TEXT, resolved_at TEXT, created_at TEXT DEFAULT (datetime('now')),
++                updated_at TEXT DEFAULT (datetime('now')));
++            CREATE TABLE experiments (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_key TEXT,
++                name TEXT NOT NULL, input_config TEXT, expected_result TEXT, actual_result TEXT,
++                verdict TEXT DEFAULT 'pending', run_at TEXT, notes TEXT, created_at TEXT DEFAULT (datetime('now')));
++            INSERT INTO meta(key,value) VALUES ('schema_version','1');
++        """)
++        if shape == "v2":
++            conn.execute("ALTER TABLE experiments ADD COLUMN updated_at TEXT DEFAULT (datetime('now'))")
++            conn.executescript("""
++                CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
++                    done_criteria TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','done','abandoned')),
++                    parent_goal_id INTEGER, phase TEXT, origin TEXT NOT NULL DEFAULT 'normal' CHECK(origin IN ('normal','backfilled')),
++                    position INTEGER, created_at TEXT DEFAULT (datetime('now')), completed_at TEXT);
++                CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id INTEGER, phase TEXT,
++                    text TEXT NOT NULL, refs TEXT, created_at TEXT DEFAULT (datetime('now')),
++                    updated_at TEXT DEFAULT (datetime('now')));
++            """)
++            conn.execute("PRAGMA user_version=2")
++        elif shape not in ("v1", "legacy-exp"):
++            conn.close()
++            raise ValueError(f"unknown project shape: {shape}")
++        if shape in ("v1", "v2", "legacy-exp"):
++            for table, column in (("tasks", "title"), ("decisions", "title"), ("issues", "title"), ("experiments", "name")):
++                for i in range(2):
++                    conn.execute(f"INSERT INTO {table}({column}) VALUES(?)", (f"{table}-{i}",))
++        conn.commit()
++        conn.close()
++        return project_dir
++
++    return make
+
+exec
+/bin/bash -lc 'rg -n "init_project_db|_step_1_1_to_2|MigrationError" README.md docs plugin/tests' in /workspace/projects/fact-infra-plugin
+ succeeded in 0ms:
+plugin/tests/test_m2_schema.py:17:    db = fs.init_project_db(str(project), "fresh")
+plugin/tests/test_m2_schema.py:26:    fs.init_project_db(str(project), "v1")
+plugin/tests/test_m2_schema.py:36:    fs.init_project_db(str(project), "legacy-exp")
+plugin/tests/test_m2_schema.py:44:    db = fs.init_project_db(str(project), "checks")
+plugin/tests/test_m2_schema.py:52:    db = fs.init_project_db(str(project), "concurrent")
+plugin/tests/test_m2_schema.py:83:        raise fs.MigrationError("forced failure")
+plugin/tests/test_m2_schema.py:85:    monkeypatch.setattr(fs, "_step_1_1_to_2", fail)
+plugin/tests/test_m2_schema.py:86:    with pytest.raises(fs.MigrationError):
+plugin/tests/test_m2_schema.py:87:        fs.init_project_db(str(project), "broken")
+plugin/tests/test_m2_schema.py:95:    db = fs.init_project_db(str(project), "compat")
+plugin/tests/test_fact_store.py:15:    init_project_db,
+plugin/tests/test_fact_store.py:59:    def test_init_project_db(self):
+plugin/tests/test_fact_store.py:62:        db_path = init_project_db(str(self.project_dir), slug)
+plugin/tests/test_fact_store.py:139:        db_path = init_project_db(str(self.project_dir), "status-test")
+plugin/tests/test_fact_store.py:240:        db_path = init_project_db(str(self.project_dir), "exp-test")
+docs/product-plan-v2-20260830.md:41:| ★P9 | 迁移触发点缺失 | `schema_version` 只写不读（:226-227 写入，全库无读取）；`init_project_db` 唯一入口是 `fact_init` → 存量库拿不到新表，v2 上线后第一次对存量库 `fact_goal_add` 即 `no such table: goals` |
+docs/state-20260831-m2-blocked.md:12:  - `MigrationError(RuntimeError)`
+docs/state-20260831-m2-blocked.md:13:  - 新增函数：`_table_names`, `_read_user_version`, `_set_user_version`, `_add_column_if_missing`, `_create_project_v2`, `_step_1_to_1_1`, `_step_1_1_to_2`, `_project_row_counts`, `_migrate_v2_project`, `_step_central_1_to_2`, `_migrate_v2_central`
+docs/state-20260831-m2-blocked.md:14:  - `init_project_db` 改用 `_migrate_v2_project(conn, db_path)`
+docs/m2-codex-prompt-A-schema.md:89:**Trigger point:** `_migrate_v2` MUST be called in `resolve_project_db` after path resolution, before returning. Also called from `init_project_db` (fresh init path: create v2 full schema + uv=2 directly). Central db migration lives in `init_central_db()`.
+docs/m2-codex-prompt-A-schema.md:120:| T1 | Fresh `init_project_db` (no project_type yet — that's M3; you only test v2 schema) | uv=2; goals/events/索引 exist; meta has slug + schema_version; 中央索引未碰 |
+docs/m2-codex-prompt-A-schema.md:125:| T11 | Migration failure rollback | monkeypatch a `_step_1_1_to_2` to raise; assert: whole transaction rolled back; uv unchanged (still 1); `.pre-v2.bak` exists; subsequent resolve retries cleanly |
+docs/m2-codex-prompt-A-schema.md:126:| T15 | Downgrade safety | Create v2 db (fresh init); run `init_project_db` with `_PROJECT_TABLES` only (simulating v1 code); assert: still works, can read tasks/decisions |
+docs/m2-codex-prompt-A-schema.md:136:6. Raise a custom exception class `MigrationError(RuntimeError)` for migration failures
+docs/tech-plan-v2-20260831.md:172:        _step_1_1_to_2(conn)                           # §3.1 + §3.2 全部 DDL/ALTER
+docs/tech-plan-v2-20260831.md:197:**触发点**：`resolve_project_db` 命中之后、返回之前统一调用（评审 C3：统一迁移入口）——这是存量库拿到新表的**唯一机制**；`init_project_db` 新建路径直接建 v2 全量并置 uv=2。中央库迁移挂在 `init_central_db()` 内（所有中央库读写都过它）。
+docs/codex-A3-run-20260831.log:14:The schema + migration code in plugin/fact_store.py is done. ONLY add tests. (1) Extend plugin/tests/conftest.py with a make_project(tmp_path, slug, shape) factory — shapes: v1 (4 tables + meta.schema_version='1' + 3 rows in each), v2 (empty), empty (no db), legacy-exp (v1 missing experiments.updated_at), zero-bytes (0-byte), legacy-central (5-row project_registry + uv=0). Also add a session fixture monkeypatching FACT_INDEX_DB to tmp path. (2) Create plugin/tests/test_m2_schema.py with these 8 tests: T1 fresh init -> uv=2 + goals/events exist; T2 v1 db auto-migrate + row counts match + .pre-v2.bak exists; T3 legacy-exp -> 1->1.1 adds updated_at; T7 goals CHECK status='xxx' raises IntegrityError; T8 concurrent: A holds BEGIN IMMEDIATE, B INSERT waits then succeeds (no OperationalError: locked); T11 migration failure: monkeypatch _step_1_1_to_2 to raise -> ROLLBACK + uv unchanged + bak exists + next resolve retries clean; T15 downgrade: v2 db opened by v1-only code (no goals/events tables exposed via SELECT) still works for tasks/decisions; T16 central legacy: legacy 5-row registry + uv=0 -> init_central_db -> uv=2 + 5 rows intact + journals unique idx. Run pytest -v. Report pass/fail count + any spec ambiguity. Do NOT touch fact_store.py. Do NOT git push.
+docs/codex-A3-run-20260831.log:133:plugin/fact_store.py:322:                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A3-run-20260831.log:239:class MigrationError(RuntimeError):
+docs/codex-A3-run-20260831.log:643:    db = fs.init_project_db(str(project), "fresh")
+docs/codex-A3-run-20260831.log:652:    fs.init_project_db(str(project), "v1")
+docs/codex-A3-run-20260831.log:662:    fs.init_project_db(str(project), "legacy-exp")
+docs/codex-A3-run-20260831.log:670:    db = fs.init_project_db(str(project), "checks")
+docs/codex-A3-run-20260831.log:678:    db = fs.init_project_db(str(project), "concurrent")
+docs/codex-A3-run-20260831.log:709:        raise fs.MigrationError("forced failure")
+docs/codex-A3-run-20260831.log:711:    monkeypatch.setattr(fs, "_step_1_1_to_2", fail)
+docs/codex-A3-run-20260831.log:712:    with pytest.raises(fs.MigrationError):
+docs/codex-A3-run-20260831.log:713:        fs.init_project_db(str(project), "broken")
+docs/codex-A3-run-20260831.log:721:    db = fs.init_project_db(str(project), "compat")
+docs/codex-A3-run-20260831.log:777:def _step_1_1_to_2(conn: sqlite3.Connection) -> None:
+docs/codex-A3-run-20260831.log:805:                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A3-run-20260831.log:812:                    raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+docs/codex-A3-run-20260831.log:816:                raise MigrationError("无法确定项目库 schema 版本")
+docs/codex-A3-run-20260831.log:826:                raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A3-run-20260831.log:830:        raise MigrationError(f"未知 schema 版本: {uv}")
+docs/codex-A3-run-20260831.log:837:            raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+docs/codex-A3-run-20260831.log:842:        _step_1_1_to_2(conn)
+docs/codex-A3-run-20260831.log:844:            raise MigrationError("迁移前后核心表行数不一致")
+docs/codex-A3-run-20260831.log:847:    except (sqlite3.Error, MigrationError) as exc:
+docs/codex-A3-run-20260831.log:849:        if isinstance(exc, MigrationError):
+docs/codex-A3-run-20260831.log:851:        raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A3-run-20260831.log:854:def init_project_db(project_dir: str, slug: str) -> str:
+docs/codex-A3-run-20260831.log:892:        raise MigrationError(f"中央索引 schema 迁移失败: {exc}") from exc
+docs/codex-A3-run-20260831.log:909:    db_path = init_project_db(project_dir, slug)
+docs/codex-A-run-20260831.log:102:**Trigger point:** `_migrate_v2` MUST be called in `resolve_project_db` after path resolution, before returning. Also called from `init_project_db` (fresh init path: create v2 full schema + uv=2 directly). Central db migration lives in `init_central_db()`.
+docs/codex-A-run-20260831.log:133:| T1 | Fresh `init_project_db` (no project_type yet — that's M3; you only test v2 schema) | uv=2; goals/events/索引 exist; meta has slug + schema_version; 中央索引未碰 |
+docs/codex-A-run-20260831.log:138:| T11 | Migration failure rollback | monkeypatch a `_step_1_1_to_2` to raise; assert: whole transaction rolled back; uv unchanged (still 1); `.pre-v2.bak` exists; subsequent resolve retries cleanly |
+docs/codex-A-run-20260831.log:139:| T15 | Downgrade safety | Create v2 db (fresh init); run `init_project_db` with `_PROJECT_TABLES` only (simulating v1 code); assert: still works, can read tasks/decisions |
+docs/codex-A-run-20260831.log:149:6. Raise a custom exception class `MigrationError(RuntimeError)` for migration failures
+docs/codex-A-run-20260831.log:215:    init_project_db,
+docs/codex-A-run-20260831.log:259:    def test_init_project_db(self):
+docs/codex-A-run-20260831.log:262:        db_path = init_project_db(str(self.project_dir), slug)
+docs/codex-A-run-20260831.log:339:        db_path = init_project_db(str(self.project_dir), "status-test")
+docs/codex-A-run-20260831.log:440:        db_path = init_project_db(str(self.project_dir), "exp-test")
+docs/codex-A-run-20260831.log:778:def init_project_db(project_dir: str, slug: str) -> str:
+docs/codex-A-run-20260831.log:835:    db_path = init_project_db(project_dir, slug)
+docs/codex-A-run-20260831.log:1070:        _step_1_1_to_2(conn)                           # §3.1 + §3.2 全部 DDL/ALTER
+docs/codex-A-run-20260831.log:1095:**触发点**：`resolve_project_db` 命中之后、返回之前统一调用（评审 C3：统一迁移入口）——这是存量库拿到新表的**唯一机制**；`init_project_db` 新建路径直接建 v2 全量并置 uv=2。中央库迁移挂在 `init_central_db()` 内（所有中央库读写都过它）。
+docs/codex-A-run-20260831.log:1417:/bin/bash -lc 'rg "_migrate|init_project_db|resolve_project_db|project_registry" -n plugin/tests plugin/fact_store.py' in /workspace/projects/fact-infra-plugin
+docs/codex-A-run-20260831.log:1422:plugin/fact_store.py:224:def init_project_db(project_dir: str, slug: str) -> str:
+docs/codex-A-run-20260831.log:1426:plugin/fact_store.py:281:    db_path = init_project_db(project_dir, slug)
+docs/codex-A-run-20260831.log:1437:plugin/tests/test_fact_store.py:15:    init_project_db,
+docs/codex-A-run-20260831.log:1439:plugin/tests/test_fact_store.py:59:    def test_init_project_db(self):
+docs/codex-A-run-20260831.log:1440:plugin/tests/test_fact_store.py:62:        db_path = init_project_db(str(self.project_dir), slug)
+docs/codex-A-run-20260831.log:1449:plugin/tests/test_fact_store.py:139:        db_path = init_project_db(str(self.project_dir), "status-test")
+docs/codex-A-run-20260831.log:1451:plugin/tests/test_fact_store.py:240:        db_path = init_project_db(str(self.project_dir), "exp-test")
+docs/codex-A-run-20260831.log:1500:def init_project_db(project_dir: str, slug: str) -> str:
+docs/codex-A-run-20260831.log:1557:    db_path = init_project_db(project_dir, slug)
+docs/codex-A-run-20260831.log:1685:+class MigrationError(RuntimeError):
+docs/codex-A-run-20260831.log:1784:+class MigrationError(RuntimeError):
+docs/codex-A-run-20260831.log:1886:+class MigrationError(RuntimeError):
+docs/codex-A-run-20260831.log:1988:+def _step_1_1_to_2(conn: sqlite3.Connection) -> None:
+docs/codex-A-run-20260831.log:2016:+                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A-run-20260831.log:2023:+                    raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+docs/codex-A-run-20260831.log:2027:+                raise MigrationError("无法确定项目库 schema 版本")
+docs/codex-A-run-20260831.log:2037:+                raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A-run-20260831.log:2041:+        raise MigrationError(f"未知 schema 版本: {uv}")
+docs/codex-A-run-20260831.log:2048:+            raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+docs/codex-A-run-20260831.log:2061:+        _step_1_1_to_2(conn)
+docs/codex-A-run-20260831.log:2063:+            raise MigrationError("迁移前后核心表行数不一致")
+docs/codex-A-run-20260831.log:2066:+    except (sqlite3.Error, MigrationError) as exc:
+docs/codex-A-run-20260831.log:2068:+        if isinstance(exc, MigrationError):
+docs/codex-A-run-20260831.log:2070:+        raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A-run-20260831.log:2073: def init_project_db(project_dir: str, slug: str) -> str:
+docs/codex-A-run-20260831.log:2133:+        raise MigrationError(f"中央索引 schema 迁移失败: {exc}") from exc
+docs/codex-A-run-20260831.log:2189:+class MigrationError(RuntimeError):
+docs/codex-A-run-20260831.log:2291:+def _step_1_1_to_2(conn: sqlite3.Connection) -> None:
+docs/codex-A-run-20260831.log:2319:+                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A-run-20260831.log:2326:+                    raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+docs/codex-A-run-20260831.log:2330:+                raise MigrationError("无法确定项目库 schema 版本")
+docs/codex-A-run-20260831.log:2340:+                raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A-run-20260831.log:2344:+        raise MigrationError(f"未知 schema 版本: {uv}")
+docs/codex-A-run-20260831.log:2351:+            raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+docs/codex-A-run-20260831.log:2364:+        _step_1_1_to_2(conn)
+docs/codex-A-run-20260831.log:2366:+            raise MigrationError("迁移前后核心表行数不一致")
+docs/codex-A-run-20260831.log:2369:+    except (sqlite3.Error, MigrationError) as exc:
+docs/codex-A-run-20260831.log:2371:+        if isinstance(exc, MigrationError):
+docs/codex-A-run-20260831.log:2373:+        raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A-run-20260831.log:2376: def init_project_db(project_dir: str, slug: str) -> str:
+docs/codex-A-run-20260831.log:2436:+        raise MigrationError(f"中央索引 schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:14:Continue from your previous run. The schema + migration code in plugin/fact_store.py is already in place (PHASE_TEMPLATES, _migrate_v2_project, _migrate_v2_central, _step_1_to_1_1, _step_1_1_to_2, _create_project_v2, _project_row_counts, MigrationError, goals/events DDL, project_registry.{category,archived_at}). DO NOT re-edit fact_store.py. ONLY do these 2 things: (1) Extend plugin/tests/conftest.py with a make_project(tmp_path, slug, shape) factory supporting shapes: v1, v2, empty, legacy-exp, zero-bytes, legacy-central (for central db). Each shape seeds the appropriate db state and returns the project_dir path. Add a session-scoped fixture that monkeypatches FACT_INDEX_DB to a tmp path. (2) Create plugin/tests/test_m2_schema.py implementing T1 (fresh init -> uv=2 + goals/events exist), T2 (v1 -> auto migrate + row counts match + .pre-v2.bak exists), T3 (legacy-exp -> 1->1.1 step adds updated_at), T7 (goals CHECK: status='xxx' raises IntegrityError), T8 (concurrent writes: A holds BEGIN IMMEDIATE; B INSERT waits then succeeds), T11 (migration failure: monkeypatch _step_1_1_to_2 to raise -> ROLLBACK + uv unchanged + .pre-v2.bak exists), T15 (downgrade safety: v2 db opened by v1-only code still works for tasks/decisions), T16 (central legacy migration: legacy 5-row registry + uv=0 -> after init_central_db uv=2 + 5 rows intact + journals unique idx in place). Then run pytest -v and report the result. Do NOT push to git. Do NOT deploy.
+docs/codex-A2-run-20260831.log:65:294:def _step_1_1_to_2(conn: sqlite3.Connection) -> None:
+docs/codex-A2-run-20260831.log:67:371:def init_project_db(project_dir: str, slug: str) -> str:
+docs/codex-A2-run-20260831.log:111:class MigrationError(RuntimeError):
+docs/codex-A2-run-20260831.log:370:def _step_1_1_to_2(conn: sqlite3.Connection) -> None:
+docs/codex-A2-run-20260831.log:398:                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A2-run-20260831.log:405:                    raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:409:                raise MigrationError("无法确定项目库 schema 版本")
+docs/codex-A2-run-20260831.log:419:                raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:423:        raise MigrationError(f"未知 schema 版本: {uv}")
+docs/codex-A2-run-20260831.log:430:            raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:435:        _step_1_1_to_2(conn)
+docs/codex-A2-run-20260831.log:437:            raise MigrationError("迁移前后核心表行数不一致")
+docs/codex-A2-run-20260831.log:440:    except (sqlite3.Error, MigrationError) as exc:
+docs/codex-A2-run-20260831.log:442:        if isinstance(exc, MigrationError):
+docs/codex-A2-run-20260831.log:444:        raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:447:def init_project_db(project_dir: str, slug: str) -> str:
+docs/codex-A2-run-20260831.log:485:        raise MigrationError(f"中央索引 schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:502:    db_path = init_project_db(project_dir, slug)
+docs/codex-A2-run-20260831.log:665:    init_project_db,
+docs/codex-A2-run-20260831.log:709:    def test_init_project_db(self):
+docs/codex-A2-run-20260831.log:712:        db_path = init_project_db(str(self.project_dir), slug)
+docs/codex-A2-run-20260831.log:789:        db_path = init_project_db(str(self.project_dir), "status-test")
+docs/codex-A2-run-20260831.log:916:plugin/fact_store.py:322:                    raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A2-run-20260831.log:1275:+    db = fs.init_project_db(str(project), "fresh")
+docs/codex-A2-run-20260831.log:1284:+    fs.init_project_db(str(project), "v1")
+docs/codex-A2-run-20260831.log:1294:+    fs.init_project_db(str(project), "legacy-exp")
+docs/codex-A2-run-20260831.log:1302:+    db = fs.init_project_db(str(project), "checks")
+docs/codex-A2-run-20260831.log:1310:+    db = fs.init_project_db(str(project), "concurrent")
+docs/codex-A2-run-20260831.log:1341:+        raise fs.MigrationError("forced failure")
+docs/codex-A2-run-20260831.log:1343:+    monkeypatch.setattr(fs, "_step_1_1_to_2", fail)
+docs/codex-A2-run-20260831.log:1344:+    with pytest.raises(fs.MigrationError):
+docs/codex-A2-run-20260831.log:1345:+        fs.init_project_db(str(project), "broken")
+docs/codex-A2-run-20260831.log:1353:+    db = fs.init_project_db(str(project), "compat")
+docs/codex-A2-run-20260831.log:1490:+    db = fs.init_project_db(str(project), "fresh")
+docs/codex-A2-run-20260831.log:1499:+    fs.init_project_db(str(project), "v1")
+docs/codex-A2-run-20260831.log:1509:+    fs.init_project_db(str(project), "legacy-exp")
+docs/codex-A2-run-20260831.log:1517:+    db = fs.init_project_db(str(project), "checks")
+docs/codex-A2-run-20260831.log:1525:+    db = fs.init_project_db(str(project), "concurrent")
+docs/codex-A2-run-20260831.log:1556:+        raise fs.MigrationError("forced failure")
+docs/codex-A2-run-20260831.log:1558:+    monkeypatch.setattr(fs, "_step_1_1_to_2", fail)
+docs/codex-A2-run-20260831.log:1559:+    with pytest.raises(fs.MigrationError):
+docs/codex-A2-run-20260831.log:1560:+        fs.init_project_db(str(project), "broken")
+docs/codex-A2-run-20260831.log:1568:+    db = fs.init_project_db(str(project), "compat")
+docs/codex-A2-run-20260831.log:1709:+    db = fs.init_project_db(str(project), "fresh")
+docs/codex-A2-run-20260831.log:1718:+    fs.init_project_db(str(project), "v1")
+docs/codex-A2-run-20260831.log:1728:+    fs.init_project_db(str(project), "legacy-exp")
+docs/codex-A2-run-20260831.log:1736:+    db = fs.init_project_db(str(project), "checks")
+docs/codex-A2-run-20260831.log:1744:+    db = fs.init_project_db(str(project), "concurrent")
+docs/codex-A2-run-20260831.log:1775:+        raise fs.MigrationError("forced failure")
+docs/codex-A2-run-20260831.log:1777:+    monkeypatch.setattr(fs, "_step_1_1_to_2", fail)
+docs/codex-A2-run-20260831.log:1778:+    with pytest.raises(fs.MigrationError):
+docs/codex-A2-run-20260831.log:1779:+        fs.init_project_db(str(project), "broken")
+docs/codex-A2-run-20260831.log:1787:+    db = fs.init_project_db(str(project), "compat")
+docs/codex-A2-run-20260831.log:1817:plugin/tests/test_fact_store.py::TestFactStore::test_init_project_db FAILED [ 14%]
+docs/codex-A2-run-20260831.log:1843:______________________ TestFactStore.test_init_project_db ______________________
+docs/codex-A2-run-20260831.log:1845:self = <plugin.tests.test_fact_store.TestFactStore testMethod=test_init_project_db>
+docs/codex-A2-run-20260831.log:1847:    def test_init_project_db(self):
+docs/codex-A2-run-20260831.log:1850:        db_path = init_project_db(str(self.project_dir), slug)
+docs/codex-A2-run-20260831.log:1901:                        raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A2-run-20260831.log:1908:                        raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:1912:                    raise MigrationError("无法确定项目库 schema 版本")
+docs/codex-A2-run-20260831.log:1922:                    raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:1926:            raise MigrationError(f"未知 schema 版本: {uv}")
+docs/codex-A2-run-20260831.log:1933:                raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:1963:>       fs.init_project_db(str(project), "v1")
+docs/codex-A2-run-20260831.log:1967:plugin/fact_store.py:377: in init_project_db
+docs/codex-A2-run-20260831.log:1985:                        raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A2-run-20260831.log:1992:                        raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:1996:                    raise MigrationError("无法确定项目库 schema 版本")
+docs/codex-A2-run-20260831.log:2006:                    raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2010:            raise MigrationError(f"未知 schema 版本: {uv}")
+docs/codex-A2-run-20260831.log:2017:                raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2022:            _step_1_1_to_2(conn)
+docs/codex-A2-run-20260831.log:2024:                raise MigrationError("迁移前后核心表行数不一致")
+docs/codex-A2-run-20260831.log:2027:        except (sqlite3.Error, MigrationError) as exc:
+docs/codex-A2-run-20260831.log:2029:            if isinstance(exc, MigrationError):
+docs/codex-A2-run-20260831.log:2031:>           raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2032:E           plugin.fact_store.MigrationError: schema 迁移失败: Cannot add a column with non-constant default
+docs/codex-A2-run-20260831.log:2034:plugin/fact_store.py:368: MigrationError
+docs/codex-A2-run-20260831.log:2051:                        raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A2-run-20260831.log:2058:                        raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2062:                    raise MigrationError("无法确定项目库 schema 版本")
+docs/codex-A2-run-20260831.log:2072:                    raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2076:            raise MigrationError(f"未知 schema 版本: {uv}")
+docs/codex-A2-run-20260831.log:2083:                raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2112:>       fs.init_project_db(str(project), "legacy-exp")
+docs/codex-A2-run-20260831.log:2116:plugin/fact_store.py:377: in init_project_db
+docs/codex-A2-run-20260831.log:2134:                        raise MigrationError(f"无效 schema_version: {row[0]}") from exc
+docs/codex-A2-run-20260831.log:2141:                        raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2145:                    raise MigrationError("无法确定项目库 schema 版本")
+docs/codex-A2-run-20260831.log:2155:                    raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2159:            raise MigrationError(f"未知 schema 版本: {uv}")
+docs/codex-A2-run-20260831.log:2166:                raise MigrationError(f"创建迁移备份失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2171:            _step_1_1_to_2(conn)
+docs/codex-A2-run-20260831.log:2173:                raise MigrationError("迁移前后核心表行数不一致")
+docs/codex-A2-run-20260831.log:2176:        except (sqlite3.Error, MigrationError) as exc:
+docs/codex-A2-run-20260831.log:2178:            if isinstance(exc, MigrationError):
+docs/codex-A2-run-20260831.log:2180:>           raise MigrationError(f"schema 迁移失败: {exc}") from exc
+docs/codex-A2-run-20260831.log:2181:E           plugin.fact_store.MigrationError: schema 迁移失败: Cannot add a column with non-constant default
+docs/codex-A2-run-20260831.log:2183:plugin/fact_store.py:368: MigrationError
+docs/codex-A2-run-20260831.log:2191:FAILED plugin/tests/test_fact_store.py::TestFactStore::test_init_project_db
+docs/codex-A2-run-20260831.log:2314:+    db = fs.init_project_db(str(project), "fresh")
+docs/codex-A2-run-20260831.log:2323:+    fs.init_project_db(str(project), "v1")
+docs/codex-A2-run-20260831.log:2333:+    fs.init_project_db(str(project), "legacy-exp")
+docs/codex-A2-run-20260831.log:2341:+    db = fs.init_project_db(str(project), "checks")
+docs/codex-A2-run-20260831.log:2349:+    db = fs.init_project_db(str(project), "concurrent")
+docs/codex-A2-run-20260831.log:2380:+        raise fs.MigrationError("forced failure")
+docs/codex-A2-run-20260831.log:2382:+    monkeypatch.setattr(fs, "_step_1_1_to_2", fail)
+docs/codex-A2-run-20260831.log:2383:+    with pytest.raises(fs.MigrationError):
+docs/codex-A2-run-20260831.log:2384:+        fs.init_project_db(str(project), "broken")
+docs/codex-A2-run-20260831.log:2392:+    db = fs.init_project_db(str(project), "compat")
+docs/codex-A2-run-20260831.log:2532:+    db = fs.init_project_db(str(project), "fresh")
+docs/codex-A2-run-20260831.log:2541:+    fs.init_project_db(str(project), "v1")
+docs/codex-A2-run-20260831.log:2551:+    fs.init_project_db(str(project), "legacy-exp")
+docs/codex-A2-run-20260831.log:2559:+    db = fs.init_project_db(str(project), "checks")
+docs/codex-A2-run-20260831.log:2567:+    db = fs.init_project_db(str(project), "concurrent")
+docs/codex-A2-run-20260831.log:2598:+        raise fs.MigrationError("forced failure")
+docs/codex-A2-run-20260831.log:2600:+    monkeypatch.setattr(fs, "_step_1_1_to_2", fail)
+docs/codex-A2-run-20260831.log:2601:+    with pytest.raises(fs.MigrationError):
+docs/codex-A2-run-20260831.log:2602:+        fs.init_project_db(str(project), "broken")
+docs/codex-A2-run-20260831.log:2610:+    db = fs.init_project_db(str(project), "compat")
+docs/review-bot-20260830.md:28:- **B4 schema_version 只写不读，迁移触发点只在 fact_init —— 遗漏**：:226-227 写入无读取；init_project_db 唯一入口是 fact_init（__init__.py:81）→ 存量库拿不到新表；草案"空跑迁移"没有可落地的代码路径。上线后第一次对存量库 fact_goal_add 即 no such table: goals。
+

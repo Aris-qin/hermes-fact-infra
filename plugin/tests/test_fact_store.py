@@ -72,7 +72,8 @@ class TestFactStore(unittest.TestCase):
         tables = [row[0] for row in cursor.fetchall()]
         conn.close()
 
-        expected_tables = ["decisions", "experiments", "issues", "meta", "tasks"]
+        # v2 schema: 4 base tables + goals + events (M2 §3)
+        expected_tables = ["decisions", "events", "experiments", "goals", "issues", "meta", "tasks"]
         # sqlite 自动生成的 sqlite_sequence 表不属于业务表，忽略
         self.assertEqual(
             sorted(t for t in tables if t != "sqlite_sequence"),
