@@ -103,6 +103,82 @@ def test_b6_apply_only():
     assert True
 
 
+def test_b7_path_match_dedup(fake_root):
+    """Slug-vs-path registration: dir name != registry slug but fact.db path matches."""
+    # nested project dir whose fact.db is registered under a different slug
+    nested = fake_root / "parent-sim" / "multiparticle"
+    nested.mkdir(parents=True)
+    (nested / "fact.db").write_bytes(b"SQLite format 3\x00" + b"\x00" * 100)
+
+    index = fake_root / "index.db"
+    conn = sqlite3.connect(index)
+    conn.execute(
+        "CREATE TABLE project_registry (slug TEXT PRIMARY KEY, db_path TEXT NOT NULL, status TEXT DEFAULT 'active')"
+    )
+    conn.execute(
+        "INSERT INTO project_registry(slug, db_path, status) VALUES('multiparticle-sim', ?, 'active')",
+        (str(nested / "fact.db"),),
+    )
+    conn.commit()
+    conn.close()
+
+    rows = br.preview(fake_root, str(index))
+    row = [r for r in rows if r["slug"] == "multiparticle"]
+    assert row, "nested dir should appear in preview"
+    assert row[0]["status"] == "skip (already registered)", (
+        "path hit must dedup even when slug differs (the multiparticle trap)"
+    )
+    assert row[0]["registry_slug"] == "multiparticle-sim"
+
+
+def test_b8_apply_idempotent_guard(fake_root, monkeypatch, tmp_path):
+    """--apply on a slug that is registered (by path) between preview and
+    apply must be skipped, not double-registered."""
+    proj = fake_root / "late-reg"
+    proj.mkdir()
+    (proj / "progress.md").write_text("# Late\n\n## Now\n### G\n", encoding="utf-8")
+
+    index = fake_root / "index.db"
+    conn = sqlite3.connect(index)
+    conn.execute(
+        "CREATE TABLE project_registry (slug TEXT PRIMARY KEY, db_path TEXT NOT NULL, status TEXT DEFAULT 'active')"
+    )
+    conn.commit()
+    conn.close()
+
+    # route storage layer into tmp
+    monkeypatch.setenv("FACT_INDEX_DB", str(index))
+    monkeypatch.setenv("FACT_PROJECTS_ROOT", str(tmp_path))
+
+    # simulate: registry got the entry AFTER preview but BEFORE apply.
+    # call #1 = preview() lookup (empty), call #2 = apply-time guard (has it)
+    real_registry_entries = br.registry_entries
+    calls = {"n": 0}
+
+    def registry_entries_seq(index_db):
+        calls["n"] += 1
+        reg = real_registry_entries(index_db)
+        if calls["n"] >= 2:
+            reg["late-reg"] = {"db_path": str(proj / "fact.db"), "status": "active"}
+        return reg
+
+    monkeypatch.setattr(br, "registry_entries", registry_entries_seq)
+
+    rc = br.main(["--projects-root", str(fake_root), "--apply", "--only", "late-reg"])
+    assert rc == 0
+
+    # guard fired: nothing was written for late-reg. The out-of-band
+    # registration lives only in the registry (mocked), so apply must have
+    # neither init'd the project db nor inserted any row.
+    assert not (proj / "fact.db").exists(), "apply must not init an already-registered project"
+    conn = sqlite3.connect(index)
+    n = conn.execute(
+        "SELECT COUNT(*) FROM project_registry WHERE slug='late-reg'"
+    ).fetchone()[0]
+    conn.close()
+    assert n == 0, "apply must not insert a row for an already-registered project"
+
+
 def test_guess_category():
     assert br.guess_category("cell-therapy-review") == "review"
     assert br.guess_category("magnetic-coil-control") == "engineering"

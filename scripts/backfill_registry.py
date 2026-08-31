@@ -97,6 +97,29 @@ def registry_entries(index_db: str) -> dict:
     return {r[0]: {"db_path": r[1], "status": r[2]} for r in rows}
 
 
+def _resolve(p: Path) -> str:
+    """Canonical path for db_path comparison (tolerates trailing slack)."""
+    return str(p.resolve())
+
+
+def find_registered(reg: dict, slug: str, pdir: Path) -> tuple | None:
+    """Match a scanned project dir against the central registry.
+
+    Two-way match (fixes the multiparticle trap, 2026-08-31):
+      1. slug hit — dir name equals a registered slug
+      2. path hit — dir's fact.db path equals a registered db_path
+        (e.g. magnetic-coil-sim/multiparticle registered as 'multiparticle-sim')
+    Returns (slug, entry) when matched, else None.
+    """
+    if slug in reg:
+        return slug, reg[slug]
+    db = _resolve(pdir / "fact.db")
+    for rslug, entry in reg.items():
+        if entry.get("db_path") and _resolve(Path(entry["db_path"])) == db:
+            return rslug, entry
+    return None
+
+
 def preview(projects_root: Path, index_db: str) -> list:
     """Return list of dicts for the preview table."""
     reg = registry_entries(index_db)
@@ -106,16 +129,17 @@ def preview(projects_root: Path, index_db: str) -> list:
         pmd = pdir / "progress.md"
         pm = progress_status(pmd)
         cat = guess_category(slug)
-        if slug in reg:
-            st = reg[slug]["status"]
-            path_ok = os.path.exists(reg[slug]["db_path"])
-            reg_status = "yes (archived)" if st == "archived" else "yes (active)"
+        hit = find_registered(reg, slug, pdir)
+        if hit:
+            rslug, entry = hit
+            path_ok = os.path.exists(entry["db_path"])
+            reg_status = "yes (archived)" if entry["status"] == "archived" else "yes (active)"
             if not path_ok:
                 reg_status = "broken (path mismatch)"
             status = "skip (already registered)"
             rows.append({
-                "path": str(pdir), "slug": slug, "category": cat, "progress": pm,
-                "registered": reg_status, "status": status, "zombie": zombie,
+                "path": str(pdir), "slug": slug, "registry_slug": rslug, "category": cat,
+                "progress": pm, "registered": reg_status, "status": status, "zombie": zombie,
             })
             continue
         if zombie:
@@ -247,10 +271,11 @@ def main(argv=None) -> int:
         skips = [r for r in rows if r["status"] != "candidate"]
         print(f"candidates: {len(cand)}   skips: {len(skips)}")
         print()
-        print("| 路径 | 建议 slug | 建议 category | progress.md | 已注册 | 状态 |")
-        print("|---|---|---|---|---|---|")
+        print("| 路径 | 建议 slug | 注册名(match) | 建议 category | progress.md | 已注册 | 状态 |")
+        print("|---|---|---|---|---|---|---|")
         for r in rows:
-            print(f"| {r['path']} | {r['slug']} | {r['category']} | {r['progress']} | {r['registered']} | {r['status']} |")
+            m = r.get("registry_slug", "—")
+            print(f"| {r['path']} | {r['slug']} | {m} | {r['category']} | {r['progress']} | {r['registered']} | {r['status']} |")
         print()
         print("K11: 中文目录排除（不显示）: " + ", ".join(sorted(K11_CHINESE_DIRS)))
         print("提示: 预览只读。确认后运行 --apply --only slug1,slug2")
@@ -263,12 +288,22 @@ def main(argv=None) -> int:
         return 2
     archive_set = {s.strip() for s in args.archive.split(",") if s.strip()}
 
+    # fresh registry snapshot for apply-time idempotence guard
+    reg = registry_entries(fact_store.central_db_path())
+
     done, skipped, failed = [], [], []
     for r in rows:
         if r["slug"] not in only:
             continue
         if r["status"] != "candidate":
             skipped.append((r["slug"], r["status"]))
+            continue
+        # idempotence guard: re-check registry at apply time (race +
+        # protects against slug-vs-path registration done between
+        # preview and apply, e.g. the multiparticle-sim case)
+        still = find_registered(reg, r["slug"], Path(r["path"]))
+        if still:
+            skipped.append((r["slug"], f"skip (already registered as {still[0]})"))
             continue
         pdir = Path(r["path"])
         try:
