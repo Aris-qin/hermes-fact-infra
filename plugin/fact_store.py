@@ -19,6 +19,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA_VERSION = 1
 
+
+class ArchivedProjectPath(str):
+    """Marker returned when a registry entry points to an archived project."""
+
 # ---------------------------------------------------------------------------
 # Schema DDL
 # ---------------------------------------------------------------------------
@@ -171,7 +175,12 @@ def _get_conn(db_path: str) -> sqlite3.Connection:
     key = db_path
     conn = getattr(_local, key, None)
     if conn is None:
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        if not os.path.exists(db_path):
+            raise FileNotFoundError(f"fact.db 不存在: {db_path}")
+        if os.path.getsize(db_path) == 0:
+            raise ValueError(f"fact.db 是空文件（0 字节），无法读取: {db_path}")
+        # 注意：此处不做任何 mkdir/建库——_get_conn 只打开已存在的库（M1 P8 治本）
+        # timeout 参数即 busy_timeout，写锁冲突等待上限 30s。
         conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         # Enable WAL mode for better concurrent write safety
@@ -298,20 +307,28 @@ def resolve_project_db(project: str, cwd: str = "") -> Optional[str]:
     Returns None when unresolvable.
     """
     cand = project.strip() if project else ""
+    def _with_archive_status(path: str) -> str:
+        idx_path = central_db_path()
+        if os.path.exists(idx_path):
+            rows = _rows(idx_path, "SELECT status FROM project_registry WHERE db_path=?", (path,))
+            if rows and rows[0].get("status") == "archived":
+                return ArchivedProjectPath(path)
+        return path
     if not cand:
         if cwd and (Path(cwd) / "fact.db").exists():
-            return str(Path(cwd) / "fact.db")
+            return _with_archive_status(str(Path(cwd) / "fact.db"))
         return None
     p = Path(cand).expanduser()
     if (p / "fact.db").exists():
-        return str(p / "fact.db")
+        return _with_archive_status(str(p / "fact.db"))
     idx = central_db_path()
     if os.path.exists(idx):
-        rows = _rows(idx, "SELECT db_path FROM project_registry WHERE slug=?", (cand,))
+        rows = _rows(idx, "SELECT db_path, status FROM project_registry WHERE slug=?", (cand,))
         if rows and os.path.exists(rows[0]["db_path"]):
-            return rows[0]["db_path"]
-    if p.is_dir():
-        return str(p / "fact.db")
+            path = rows[0]["db_path"]
+            if rows[0].get("status") == "archived":
+                return ArchivedProjectPath(path)
+            return path
     return None
 
 

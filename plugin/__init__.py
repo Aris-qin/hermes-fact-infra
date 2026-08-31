@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import fact_store as fs
@@ -54,10 +55,16 @@ def _resolve(args: Dict[str, Any], kw: Dict[str, Any]) -> Tuple[Optional[str], O
     cwd = kw.get("cwd") or ""
     db_path = fs.resolve_project_db(project, cwd=cwd)
     if db_path is None:
+        from pathlib import Path
+        candidate = Path(project).expanduser()
+        if candidate.is_dir():
+            return None, f"目录存在但无 fact.db，先 fact_init: {candidate}"
         return None, (
             f"无法定位项目 fact.db（project={project!r}）。"
             "先用 fact_init 初始化，或传项目目录/slug。"
         )
+    if isinstance(db_path, fs.ArchivedProjectPath):
+        return None, f"项目已归档，路径 {str(db_path)}（用 fact_rebind activate=true 恢复）"
     return db_path, None
 
 
@@ -118,10 +125,54 @@ def _h_fact_index(args: Dict[str, Any], **kw: Any) -> str:
     try:
         fs.init_central_db()
         rows = fs._rows(idx, "SELECT * FROM project_registry ORDER BY slug")
+        for row in rows:
+            row["path_ok"] = bool(os.path.exists(row.get("db_path", "")))
+            if not row["path_ok"]:
+                row["提示"] = "路径失联，请用 fact_rebind 修复"
         journals = fs._rows(idx, "SELECT id, name, abbrev, if_value, jcr_quartile FROM journals ORDER BY name")
     except Exception as exc:
         return _err(f"读取中央索引失败: {exc}")
     return _ok(projects=rows, journals=journals, index_db=idx)
+
+
+def _h_fact_rebind(args: Dict[str, Any], **kw: Any) -> str:
+    project, err = _need(args, "project")
+    if err:
+        return _err(err)
+    idx = fs.init_central_db()
+    try:
+        rows = fs._rows(idx, "SELECT * FROM project_registry WHERE slug=?", (project.strip(),))
+        if not rows:
+            return _err(f"未找到项目注册记录: {project}")
+        row = rows[0]
+        before = row["db_path"]
+        requested = (args.get("db_path") or "").strip()
+        candidates = []
+        if requested:
+            candidates = [requested]
+        else:
+            from pathlib import Path
+            # 探测根可被测试覆盖（FACT_PROJECTS_ROOT），生产缺省 /workspace/projects
+            projects_root = Path(os.environ.get("FACT_PROJECTS_ROOT") or "/workspace/projects")
+            root = projects_root / project.strip()
+            if root.is_dir():
+                candidates.append(str(root / "fact.db"))
+                candidates.extend(str(p / "fact.db") for p in root.iterdir() if p.is_dir())
+        valid = [p for p in candidates if os.path.isfile(p) and os.path.getsize(p) > 0]
+        if len(valid) > 1:
+            # 多候选时不猜（tech-plan §6.5）：列出候选让调用方用 db_path 参数显式指定
+            return _err(
+                f"探测到 {len(valid)} 个候选 fact.db，请显式提供 db_path 参数，候选: "
+                + " | ".join(valid)
+            )
+        if not valid:
+            return _err("未探测到可用 fact.db，请显式提供 db_path（不猜路径）")
+        after = valid[0]
+        fs._exec(idx, "UPDATE project_registry SET db_path=?, updated_at=? WHERE slug=?",
+                 (after, fs.now_iso(), project.strip()))
+    except Exception as exc:
+        return _err(f"fact_rebind 失败: {exc}")
+    return _ok(message="registry 路径已修复", project=project.strip(), before=before, after=after)
 
 
 def _h_fact_archive(args: Dict[str, Any], **kw: Any) -> str:
@@ -393,6 +444,13 @@ def _schemas() -> List[Dict[str, Any]]:
             {}, [],
         ),
         _schema(
+            "fact_rebind", "修复项目注册表中失联的 fact.db 路径",
+            {"project": _P_PROJECT,
+             "db_path": {**_P_STR, "description": "可选：显式指定新的 fact.db 路径"},
+             "activate": {"type": "boolean", "description": "预留：归档项目再激活"}},
+            ["project"],
+        ),
+        _schema(
             "fact_archive", "将项目标记为 archived（移出活跃视图）",
             {"project": _P_PROJECT}, ["project"],
         ),
@@ -480,6 +538,7 @@ _TOOL_HANDLERS: Dict[str, Callable[[Dict[str, Any]], str]] = {
     "fact_status": _h_fact_status,
     "fact_query": _h_fact_query,
     "fact_index": _h_fact_index,
+    "fact_rebind": _h_fact_rebind,
     "fact_archive": _h_fact_archive,
     "fact_task_add": _h_fact_task_add,
     "fact_task_update": _h_fact_task_update,
