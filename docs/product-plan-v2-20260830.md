@@ -1,6 +1,6 @@
 # fact-infra v2 产品方案（v1.2，2026-08-31 敲定轮）
 
-> 状态：**产品方案 v1.2（2026-08-31 敲定轮）**。评审记录见同目录 review-bot-20260830.md；技术方案见 tech-plan-v2-20260831.md。
+> 状态：**产品方案 v1.2 定稿（2026-08-31 敲定，全部待定项清零）**。评审记录见同目录 review-bot-20260830.md；技术方案见 tech-plan-v2-20260831.md（同步定稿）。
 > **v1.2 变更**（对齐技术方案实测修正 R1-R4 + Q 拍板）：① 归档根定为 `已完成归档/` 唯一根（§5）；② stale 阈值定 14d（§2.4）；③ 迁移版本真源改 `PRAGMA user_version`（§2.3，技术决策 D1）；④ P2 数字复核：registry 5 行（aztc 已注册）、实库 6 个 = 5 真实 + 1 僵尸（R1）；⑤ 并发风险澄清：`connect(timeout=30)` 即 busy_timeout=30s，写锁等待保护已存在（R3）。
 > v1.0 整合首轮评审 C1-C9；**v1.1 增量整合 8 份独立评审**（重复派发两批：21:39-22:01 批全败于后台 shell 无 PATH，22:02 批 8 份全部成功，M0 已执行），关键收敛见 §1.6。
 > 本版决策记录：fact-infra-plugin/fact.db DECISION #1（采纳 C1-C9）+ DECISION #2（8 评审收敛）。
@@ -70,7 +70,7 @@ Review bot（volcengine-agent/glm-5-3-flash，session 20260830_220351_8fc41f）�
 | K13 | phase_set 软守卫（切 phase 时列出未闭环 goals + confirm 字段）；**goals nudge**（写入工具回包在 48h 无 progress 且有 active goals 时附一行提醒） | 各 1/7 | §2.3 采纳（软守卫进 fact_phase_set；nudge 列为 M3 可选项） |
 | K14 | **模板快照进 meta**：init 时把该类型 phase 序列存项目库，改模板不影响存量 | 1/7 | 采纳，写进 §2.2 events 段说明 |
 
-未采纳（记录在案）：a2f74daa 份建议 phase_set"不校验顺序"与 cdf902 份"confirm 软守卫"同时采纳不冲突（跳转自由 + 切换前知情）；230d595/cb1e30 份建议砍 grant/revision/patent 模板到两套——不采纳（模板只是静态常量，零维护成本，上线后按实际项目逐个启用）；**348e6b 建议把 touch_activity 挂到 fact_status/fact_query（只读工具）——拒绝：K8 设计的前提就是只读工具不刷 last_activity，否则 staleness 检测永远读不到"落后"状态，自相矛盾**。**分歧待 Q 拍板：d66cb3 建议 done_criteria 用 schema 级 NOT NULL（创建时必填）；与 K7 多数共识（工具层 _need 必填 + 回填豁免，3/7）冲突——维持 K7：NOT NULL 会逼"先占位后补判据"的人当场编判据，工具层必填既强制又留活路**。
+未采纳（记录在案）：a2f74daa 份建议 phase_set"不校验顺序"与 cdf902 份"confirm 软守卫"同时采纳不冲突（跳转自由 + 切换前知情）；230d595/cb1e30 份建议砍 grant/revision/patent 模板到两套——不采纳（模板只是静态常量，零维护成本，上线后按实际项目逐个启用）；**348e6b 建议把 touch_activity 挂到 fact_status/fact_query（只读工具）——拒绝：K8 设计的前提就是只读工具不刷 last_activity，否则 staleness 检测永远读不到"落后"状态，自相矛盾**。**已拍板（Q 2026-08-31，定案）：d66cb3 建议 done_criteria 用 schema 级 NOT NULL（创建时必填）；与 K7 多数共识（工具层 _need 必填 + 回填豁免，3/7）冲突——维持 K7：NOT NULL 会逼"先占位后补判据"的人当场编判据，工具层必填既强制又留活路**。
 
 ## 2. 产品设计
 
@@ -172,7 +172,7 @@ events.md 与 fact.db 漂移治理：resume 检查时对比时间戳，不一致
 
 ## 4. 存量数据迁移
 
-回填脚本（scripts/backfill_registry.py）：扫 `/workspace/projects/` 下全部 fact.db（**递归 maxdepth 3——cb1e30 B3：平面 glob `*/fact.db` 会漏掉 magnetic-coil-sim/multiparticle/fact.db 这类嵌套库**）+ progress.md → 输出预览（建议 category / goals 骨架 / phase 推断）→ Q 逐项确认 → 执行。**脚本只做预览和执行，判断由 Q 完成**（符合"逐项确认再迁"偏好）。**注册口径（d66cb3）：顶层 20 目录 − fact-infra-plugin 自身 = 19 候选；排除中文目录 4 项（K11）→ 约 15 个注册候选；mihomo-mcp / reviewer-workflow 等基建目录算不算，M2 预览时由 Q 逐项定**。
+回填脚本（scripts/backfill_registry.py）：扫 `/workspace/projects/` 下全部 fact.db（**递归 maxdepth 3——cb1e30 B3：平面 glob `*/fact.db` 会漏掉 magnetic-coil-sim/multiparticle/fact.db 这类嵌套库**）+ progress.md → 输出预览（建议 category / goals 骨架 / phase 推断）→ Q 逐项确认 → 执行。**脚本只做预览和执行，判断由 Q 完成**（符合"逐项确认再迁"偏好）。**注册口径（d66cb3，Q 2026-08-31 确认）：顶层 20 目录 − fact-infra-plugin 自身 = 19 候选；排除中文目录 4 项（K11）→ 约 15 个注册候选；mihomo-mcp / reviewer-workflow 等基建目录算不算，M2 预览时由 Q 逐项定**。
 
 - coil-control：COIL-FLOW/COIL-PRODUCT-01/COIL-TECH-01~04 决策保留，另建 goals（模块①~④ done，⑤⑥ active）；**COIL-FLOW 原决策标 superseded（评审 K10）**——流程已升级为 phase+goals 结构，不再由单条 decision 承载
 - coil-sim：7 tasks 挂到对应 goal（路线 H/A done；C1/COMSOL blocked 归"迭代生成"）；**multiparticle 子项目表达（348e6b 二选一）：取 category=engineering + goals 扁平化，registry 不加 parent_slug 列（保持 registry 最小面）**
@@ -183,8 +183,8 @@ events.md 与 fact.db 漂移治理：resume 检查时对比时间戳，不一致
 
 | 风险/问题 | 现判 | 待 Q 定 |
 |---|---|---|
-| 回填自动化程度 | 脚本预览 + 人工确认，不用 LLM 自动判断 | 确认 |
-| progress.md 漂移残余风险 | ★失效模式下 stale 无上界，恢复依赖 resume 提示 + 人工补记（评审 C7 明文化） | 接受与否 |
+| 回填自动化程度 | 脚本预览 + 人工确认，不用 LLM 自动判断 | **已确认（Q 2026-08-31）** |
+| progress.md 漂移残余风险 | ★失效模式下 stale 无上界，恢复依赖 resume 提示 + 人工补记（评审 C7 明文化） | **已接受（Q 2026-08-31：约定式同步 + resume 提示兜底，失效模式已明文化）** |
 | **归档根规范化（评审 a40801 提出）** | **已拍板（Q 2026-08-31）：`已完成归档/` 唯一根**（Q："_archive" 似临时站，会混乱）。fact_archive 建议 mv 目标 = `已完成归档/<slug>/`；fact_index 对 archived 项目 path_exists=False 只提示不报警；M3 归档验证用例路径按 `已完成归档/` 写。`_archive/` 旧区内容后续人工 mv 并入（逐项确认，属目录整理、不在插件代码范围） | 已定 |
 | 多入口并发写 fact.db | SQLite WAL 已开（fact_store.py:178 实核）；★8-31 实测（R3）：`connect(timeout=30)` 即 busy_timeout=30s，写锁冲突等待 30s 而非立即失败——保护已存在，风险低。gateway 长驻进程需观察 WAL 文件增长（348e6b） | 已实测澄清 |
 | phase 枚举是否够表达 | C4 修订后 7 类型上线，不够再加 | 用中观察 |
