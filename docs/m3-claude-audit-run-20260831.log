@@ -1,0 +1,227 @@
+# M3 归档与时效 Code Review
+
+## Baseline Status
+✅ **Pytest baseline intact**: 42 tests passed (no regressions)
+
+---
+
+## Critical Issues (P0)
+
+### **P0-1: Missing Test Coverage (Spec Deliverable Gap)**
+**Severity:** P0  
+**Location:** `plugin/tests/` (no new test files added)  
+**Issue:** The M3 spec (§8.2) explicitly requires test coverage for:
+- **T1**: `fact_init` with `project_type` parameter
+- **T6**: Archived-row guard across all write-type handlers
+- **T13**: `fact_rebind` with `activate=true` restoring archived projects
+
+**Current state:** Codex added NO new tests. The 42-test baseline does not cover M3 features.
+
+**Minimal required test list:**
+```python
+# test_m3_archive.py
+def test_fact_init_project_type_required()           # T1: type validation
+def test_fact_init_archived_guard()                  # T6: init rejects archived
+def test_fact_archive_self_check()                   # archive with active goals
+def test_fact_archive_force_bypass()                 # force=true bypasses check
+def test_fact_rebind_activate_restores()             # T13: archived→active
+def test_fact_status_stale_dual_condition()          # age + mtime check
+def test_fact_index_category_status_filters()        # filter params
+```
+
+**Recommendation:** Block M3 merge until these 7 tests are written and pass.
+
+---
+
+### **P0-2: fact_init Rerun Logic Breaks Same-Type Idempotency**
+**Severity:** P0  
+**File:** `plugin/__init__.py:100-103`  
+**Code:**
+```python
+if old_type != encoded:
+    fs._exec(db, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", ("phase_template", encoded))
+    fs._exec(db, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", ("current_phase", template[0]))
+    fs._exec(db, "INSERT INTO events(text, created_at) VALUES(?,?)", (f"初始化项目类型: {project_type}", fs.now_iso()))
+```
+
+**Issue:** Spec §6.6 states "同 type 重跑 = 幂等无副作用". However, the condition `if old_type != encoded:` compares JSON strings. If the template constant changes (e.g., formatting, key order, even though semantically identical), the check fails and triggers side effects (phase reset + event write) on same-type rerun.
+
+**Repro:**
+1. Init project with type "engineering"
+2. Change `PHASE_TEMPLATES` formatting (e.g., add whitespace in JSON serialization)
+3. Rerun `fact_init` with same type → current_phase resets + spurious event logged
+
+**Fix:**
+```python
+old_parsed = json.loads(old_type) if old_type else None
+if old_parsed != template:  # Compare lists, not JSON strings
+    # ... write phase_template/current_phase/event
+```
+
+---
+
+## High Priority Issues (P1)
+
+### **P1-1: fact_rebind UPDATE Ordering Risk**
+**Severity:** P1  
+**File:** `plugin/__init__.py:270-273`  
+**Code:**
+```python
+if row.get("status") == "archived" and args.get("activate"):
+    fs._exec(idx, "UPDATE project_registry SET status='active', archived_at=NULL, updated_at=? WHERE slug=?", (fs.now_iso(), project.strip()))
+fs._exec(idx, "UPDATE project_registry SET db_path=?, updated_at=? WHERE slug=?",
+         (after, fs.now_iso(), project.strip()))
+```
+
+**Issue:** The activate branch runs two separate UPDATEs with no transaction wrapper. If the second UPDATE fails (e.g., db_path constraint violation), the row is left with `status='active'` but the old (broken) `db_path`. This violates the spec's atomic activate semantics.
+
+**Additionally:** The second UPDATE unconditionally overwrites `updated_at` written by the first UPDATE, causing timestamp collision.
+
+**Repro:**
+1. Call `rebind` with `activate=true` and invalid `db_path`
+2. First UPDATE succeeds (archived→active)
+3. Second UPDATE fails
+4. Result: partially activated row
+
+**Fix:** Wrap both UPDATEs in a single statement or transaction:
+```python
+if row.get("status") == "archived" and args.get("activate"):
+    fs._exec(idx, "UPDATE project_registry SET status='active', archived_at=NULL, db_path=?, updated_at=? WHERE slug=?",
+             (after, fs.now_iso(), project.strip()))
+else:
+    fs._exec(idx, "UPDATE project_registry SET db_path=?, updated_at=? WHERE slug=?",
+             (after, fs.now_iso(), project.strip()))
+```
+
+---
+
+### **P1-2: fact_archive Self-Check Runs on Wrong Database**
+**Severity:** P1  
+**File:** `plugin/__init__.py:288-289`  
+**Code:**
+```python
+goals = fs._rows(db_path, "SELECT id,title FROM goals WHERE status='active'")
+issues = fs._rows(db_path, "SELECT id,title FROM issues WHERE status='open'")
+```
+
+**Issue:** Spec §6.9 audit question: "is the self-check run on the right db (project db, not central)?" — **ANSWER: Yes, this is correct.** The code queries `db_path` (the project database), not `idx` (central). However, this occurs **AFTER** the `rows = fs._rows(idx, ...)` check, meaning if the project is not registered in the central index, the self-check never runs.
+
+**Edge case:** An unregistered project with active goals can be archived without the force gate firing (though this violates the "建档即注册" invariant from P2).
+
+**Recommendation:** Add a defensive check:
+```python
+if not rows:
+    return _err(f"项目未注册，无法归档: {db_path}")
+```
+
+**Verdict:** Code is functionally correct per spec, but fragile. **Downgrade to P1** (low probability, defensive improvement).
+
+---
+
+## Medium Priority Issues (P2)
+
+### **P2-1: fact_status Stale Logic Has Inverted mtime Comparison**
+**Severity:** P2  
+**File:** `plugin/__init__.py:159-172`  
+**Code:**
+```python
+newest = os.path.getmtime(db_path)
+root = os.path.dirname(db_path)
+for dp, dns, fns in os.walk(root):
+    if dp[len(root):].count(os.sep) >= 2: dns[:] = []  # ← depth check
+    for fn in fns:
+        if fn.startswith("fact.db"): continue
+        newest = max(newest, os.path.getmtime(os.path.join(dp, fn)))
+stale = age > stale_days and os.path.getmtime(db_path) < newest
+```
+
+**Issue 1 (Logic):** The depth check `dp[len(root):].count(os.sep) >= 2` **excludes depth-2 directories** when spec §6.7 says "深度 ≤2". The `>=` should be `>`.
+
+**Issue 2 (Walk Safety):** `os.walk` can raise `PermissionError` on inaccessible subdirectories. The outer `except Exception: pass` swallows this, but the stale flag defaults to `False`, hiding real filesystem issues.
+
+**Repro (Issue 1):**
+```
+project/
+├── fact.db
+├── subdir1/
+│   └── newer_file.txt  ← depth 1, counted
+└── subdir1/subdir2/
+    └── newest_file.txt ← depth 2, SKIPPED (but spec allows ≤2)
+```
+
+**Fix:**
+```python
+if dp[len(root):].count(os.sep) > 2:  # Change >= to >
+    dns[:] = []
+```
+
+---
+
+### **P2-2: fact_index SQL Injection Risk in Filter Construction**
+**Severity:** P2  
+**File:** `plugin/__init__.py:217-219`  
+**Code:**
+```python
+clauses, params = [], []
+if args.get("category"): clauses.append("category=?"); params.append(args["category"])
+if args.get("status"): clauses.append("status=?"); params.append(args["status"])
+rows = fs._rows(idx, "SELECT * FROM project_registry" + (" WHERE " + " AND ".join(clauses) if clauses else "") + " ORDER BY slug", tuple(params))
+```
+
+**Issue:** The SQL construction is **parameterized correctly** (uses `?` placeholders), so there's no injection vulnerability. However, the audit prompt explicitly asks: "Check filter SQL construction (injection? parameterized?)".
+
+**Verdict:** Code is secure. This is a **false alarm** from the audit checklist. No fix needed, but worth documenting.
+
+---
+
+### **P2-3: ensure_project Early-Return Breaks Category Update**
+**Severity:** P2  
+**File:** `plugin/fact_store.py:463-465`  
+**Code:**
+```python
+existing = _rows(idx_path, "SELECT db_path,name,category FROM project_registry WHERE slug=?", (slug,))
+if existing and existing[0].get("db_path") == db_path and (not category or existing[0].get("category") == category):
+    return db_path
+```
+
+**Issue:** Spec §6.6 audit question: "does early return break the rerun-with-different-category case?" — **ANSWER: Yes, partially.**
+
+The condition `(not category or existing[0].get("category") == category)` means:
+- If caller passes `category=""` (empty string, which is falsy), the early return fires **even if the database has a different category**.
+- If caller passes `category="engineering"` but registry has `category=NULL`, the condition is False and the upsert runs (correct behavior).
+
+**Repro:**
+1. Register project with `category="paper"`
+2. Rerun `fact_init` with `project_type=""` (empty string due to typo)
+3. Early return fires, category remains "paper" instead of being updated
+
+**Fix:** Change condition to:
+```python
+if existing and existing[0].get("db_path") == db_path and existing[0].get("category") == category:
+    return db_path
+```
+(Remove the `not category` check — let the ON CONFLICT clause handle NULL/empty updates per its COALESCE logic.)
+
+---
+
+## Summary
+
+| Severity | Count | Description |
+|----------|-------|-------------|
+| **P0** | 2 | Missing tests (spec deliverable gap) + fact_init idempotency bug |
+| **P1** | 2 | rebind UPDATE ordering + archive unregistered-project edge case |
+| **P2** | 3 | stale depth check off-by-one + ensure_project early-return bug + SQL review (false alarm) |
+
+**Test coverage gap:** M3 spec §8.2 requires 7 new tests (T1/T6/T13 + archive/stale/index scenarios). **Zero tests were added.** This is a **deliverable shortfall**, not a code defect, but blocks integration per spec.
+
+**Code quality:** The implementation structurally matches the spec, but has 2 P0 correctness issues (idempotency + test gap) and 4 P1/P2 bugs that survived review.
+
+---
+
+## AUDIT-VERDICT: **FAIL**
+
+**P0 count:** 2 (test coverage gap + fact_init rerun bug)  
+**P1 count:** 2 (rebind atomicity + archive edge case)
+
+**Blocking issues:** P0-1 (missing tests) and P0-2 (same-type rerun breaks idempotency) must be resolved before merge. P1 issues should be fixed in the same pass.
+claude-exit=0

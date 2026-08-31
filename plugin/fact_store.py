@@ -455,18 +455,25 @@ def init_central_db() -> str:
     return db_path
 
 
-def ensure_project(project_dir: str, slug: str, name: str = "") -> str:
+def ensure_project(project_dir: str, slug: str, name: str = "", category: str = "") -> str:
     """Idempotent project init + registry upsert. Returns db path."""
     db_path = init_project_db(project_dir, slug)
     init_central_db()
+    idx_path = central_db_path()
+    existing = _rows(idx_path, "SELECT db_path,name,category FROM project_registry WHERE slug=?", (slug,))
+    # claude audit P2-3: 去掉 `not category` 短路——调用方显式传空字符串时不应吞掉
+    # 更新（让 ON CONFLICT 的 COALESCE 处理 NULL/空）；仅当 category 完全一致才短路
+    if existing and existing[0].get("db_path") == db_path and existing[0].get("category") == category:
+        return db_path
     _exec(
-        central_db_path(),
-        """INSERT INTO project_registry(slug, db_path, name, updated_at)
-           VALUES(?,?,?,?)
+        idx_path,
+        """INSERT INTO project_registry(slug, db_path, name, category, updated_at)
+           VALUES(?,?,?,?,?)
            ON CONFLICT(slug) DO UPDATE SET db_path=excluded.db_path,
                                             name=excluded.name,
+                                            category=COALESCE(excluded.category, project_registry.category),
                                             updated_at=excluded.updated_at""",
-        (slug, db_path, name or slug, now_iso()),
+        (slug, db_path, name or slug, category or None, now_iso()),
     )
     return db_path
 

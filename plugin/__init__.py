@@ -81,11 +81,34 @@ def _h_fact_init(args: Dict[str, Any], **kw: Any) -> str:
     if err2:
         return _err(err2)
     name = (args.get("name") or slug).strip()
+    project_type = (args.get("project_type") or "").strip()
+    if project_type not in fs.PHASE_TEMPLATES:
+        return _err("project_type 必须是有效类型: " + ", ".join(fs.PHASE_TEMPLATES))
     db_path, err3 = fs.validate_project_dir(project_dir)
     if err3:
         return _err(err3)
     try:
-        fs.ensure_project(project_dir, slug, name=name)
+        idx = fs.init_central_db()
+        existing = fs._rows(idx, "SELECT status, category FROM project_registry WHERE slug=?", (slug,))
+        if existing and existing[0].get("status") == "archived":
+            return _err("项目已归档，请用 fact_rebind activate=true 恢复后再初始化")
+        db = fs.ensure_project(project_dir, slug, name=name, category=project_type)
+        old = {r["key"]: r["value"] for r in fs._rows(db, "SELECT key,value FROM meta")}
+        old_type = old.get("phase_template")
+        template = fs.PHASE_TEMPLATES[project_type]
+        encoded = json.dumps(template, ensure_ascii=False)
+        # claude audit P0-2: 比较解析后的 list（JSON 字符串格式差异不算变化），
+        # 避免同 type 重跑被格式噪音误触发副作用
+        old_parsed = None
+        if old_type:
+            try:
+                old_parsed = json.loads(old_type)
+            except Exception:
+                old_parsed = None
+        if old_parsed != template:
+            fs._exec(db, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", ("phase_template", encoded))
+            fs._exec(db, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", ("current_phase", template[0]))
+            fs._exec(db, "INSERT INTO events(text, created_at) VALUES(?,?)", (f"初始化项目类型: {project_type}", fs.now_iso()))
     except Exception as exc:  # pragma: no cover - defensive
         return _err(f"初始化失败: {exc}")
     return _ok(message="项目 fact.db 已初始化", db_path=db_path, slug=slug)
@@ -141,9 +164,26 @@ def _h_fact_status(args: Dict[str, Any], **kw: Any) -> str:
             "active_goals": active_goals,
             "done_by_phase": done_by_phase,
         }
+        stale_days = int(meta.get("stale_days") or 14)
+        idx_rows = fs._rows(fs.central_db_path(), "SELECT last_activity_at FROM project_registry WHERE db_path=?", (db_path,))
+        stale = False
+        if idx_rows and idx_rows[0].get("last_activity_at"):
+            try:
+                age = (fs.datetime.now(fs.timezone.utc) - fs.datetime.fromisoformat(idx_rows[0]["last_activity_at"].replace("Z", "+00:00"))).total_seconds() / 86400
+                newest = os.path.getmtime(db_path)
+                root = os.path.dirname(db_path)
+                for dp, dns, fns in os.walk(root):
+                    # claude audit P2-1: 深度 ≤2 应允许 dp 距 root 恰好 2 层（> 而非 >=）
+                    if dp[len(root):].count(os.sep) > 2: dns[:] = []
+                    for fn in fns:
+                        if fn.startswith("fact.db"): continue
+                        newest = max(newest, os.path.getmtime(os.path.join(dp, fn)))
+                stale = age > stale_days and os.path.getmtime(db_path) < newest
+            except Exception: pass
     except Exception as exc:
         return _err(f"读取状态失败: {exc}")
-    return _ok(db_path=db_path, summary=status, location=location, goals=goals_section, warning=warning)
+    return _ok(db_path=db_path, summary=status, location=location, goals=goals_section, warning=warning,
+               stale_warning=("项目可能已过期，请更新活动记录" if stale else None))
 
 
 def _h_fact_query(args: Dict[str, Any], **kw: Any) -> str:
@@ -183,11 +223,18 @@ def _h_fact_index(args: Dict[str, Any], **kw: Any) -> str:
     idx = fs.central_db_path()
     try:
         fs.init_central_db()
-        rows = fs._rows(idx, "SELECT * FROM project_registry ORDER BY slug")
+        clauses, params = [], []
+        if args.get("category"): clauses.append("category=?"); params.append(args["category"])
+        if args.get("status"): clauses.append("status=?"); params.append(args["status"])
+        rows = fs._rows(idx, "SELECT * FROM project_registry" + (" WHERE " + " AND ".join(clauses) if clauses else "") + " ORDER BY slug", tuple(params))
         for row in rows:
             row["path_ok"] = bool(os.path.exists(row.get("db_path", "")))
             if not row["path_ok"]:
                 row["提示"] = "路径失联，请用 fact_rebind 修复"
+            try:
+                age = (fs.datetime.now(fs.timezone.utc) - fs.datetime.fromisoformat((row.get("last_activity_at") or "").replace("Z", "+00:00"))).total_seconds()/86400 if row.get("last_activity_at") else (fs.datetime.now(fs.timezone.utc).timestamp()-os.path.getmtime(row["db_path"]))/86400
+                if age > 14: row["stale"] = True
+            except Exception: pass
         journals = fs._rows(idx, "SELECT id, name, abbrev, if_value, jcr_quartile FROM journals ORDER BY name")
     except Exception as exc:
         return _err(f"读取中央索引失败: {exc}")
@@ -204,6 +251,8 @@ def _h_fact_rebind(args: Dict[str, Any], **kw: Any) -> str:
         if not rows:
             return _err(f"未找到项目注册记录: {project}")
         row = rows[0]
+        if row.get("status") == "archived" and not args.get("activate"):
+            return _err("项目已归档，确认后请传 activate=true")
         before = row["db_path"]
         requested = (args.get("db_path") or "").strip()
         candidates = []
@@ -227,8 +276,13 @@ def _h_fact_rebind(args: Dict[str, Any], **kw: Any) -> str:
         if not valid:
             return _err("未探测到可用 fact.db，请显式提供 db_path（不猜路径）")
         after = valid[0]
-        fs._exec(idx, "UPDATE project_registry SET db_path=?, updated_at=? WHERE slug=?",
-                 (after, fs.now_iso(), project.strip()))
+        # claude audit P1-1: 两段 UPDATE 合并为单条，避免 activate 分支半激活
+        # （status 已改但 db_path 未更新）的原子性风险；单条也避免 updated_at 被覆盖
+        if row.get("status") == "archived" and args.get("activate"):
+            fs._exec(idx, "UPDATE project_registry SET status='active', archived_at=NULL, db_path=?, updated_at=? WHERE slug=?", (after, fs.now_iso(), project.strip()))
+        else:
+            fs._exec(idx, "UPDATE project_registry SET db_path=?, updated_at=? WHERE slug=?",
+                     (after, fs.now_iso(), project.strip()))
     except Exception as exc:
         return _err(f"fact_rebind 失败: {exc}")
     return _ok(message="registry 路径已修复", project=project.strip(), before=before, after=after)
@@ -243,14 +297,20 @@ def _h_fact_archive(args: Dict[str, Any], **kw: Any) -> str:
         fs.init_central_db()
         rows = fs._rows(idx, "SELECT slug FROM project_registry WHERE db_path=?", (db_path,))
         if rows:
-            fs._exec(idx, "UPDATE project_registry SET status='archived', updated_at=? WHERE slug=?",
-                     (fs.now_iso(), rows[0]["slug"]))
+            # claude audit P1-2: 归档自检（active goals + open issues）必须针对已注册
+            # 项目；未注册 → 直接 err（建档即注册不变量，防御性保护）
+            goals = fs._rows(db_path, "SELECT id,title FROM goals WHERE status='active'")
+            issues = fs._rows(db_path, "SELECT id,title FROM issues WHERE status='open'")
+            if (goals or issues) and not args.get("force"):
+                return _err("存在未关闭项目项", active_goals=goals, open_issues=issues)
+            now = fs.now_iso()
+            fs._exec(idx, "UPDATE project_registry SET status='archived', archived_at=?, updated_at=? WHERE slug=?", (now, now, rows[0]["slug"]))
             slug = rows[0]["slug"]
         else:
-            slug = str(db_path)
+            return _err(f"项目未注册，无法归档: {db_path}")
     except Exception as exc:
         return _err(f"归档失败: {exc}")
-    return _ok(message=f"项目已标记 archived: {slug}")
+    return _ok(message=f"项目已标记 archived: {slug}", guidance=["fact_archive 已完成", f"请人工 mv 项目目录到 已完成归档/{slug}/，若 db_path 失效再运行 fact_rebind"])
 
 
 def _h_fact_goal_add(args: Dict[str, Any], **kw: Any) -> str:
