@@ -98,15 +98,22 @@ def test_t10_goal_update_closure(tmp_path, monkeypatch):
     events = fs._rows(db, "SELECT * FROM events WHERE goal_id=? AND text LIKE '%status%'", (goal_id,))
     assert events, "status-change event should exist"
 
-    # (b) status->done with done_criteria empty on a fresh goal -> warning + execute
+    # (b) normal goal with empty done_criteria -> K7 error (blocked)
     r4 = _run_handler("fact_goal_add", {"project": pdir, "title": "G2", "done_criteria": "ok"})
     goal2 = r4["goal_id"]
     fs._exec(db, "UPDATE goals SET done_criteria=NULL WHERE id=?", (goal2,))
     r5 = _run_handler("fact_goal_update", {"project": pdir, "goal_id": goal2, "status": "done"})
-    assert r5.get("ok") is True, r5
-    assert r5.get("warning"), f"expected warning for missing done_criteria, got {r5}"
+    assert r5.get("error"), f"expected K7 error, got {r5}"
+    assert "done_criteria" in r5.get("error", "")
     g2 = fs._rows(db, "SELECT * FROM goals WHERE id=?", (goal2,))[0]
-    assert g2["status"] == "done"
+    assert g2["status"] == "active", "normal goal without done_criteria should stay active"
+
+    # (b2) backfilled goal with empty done_criteria -> warning + execute
+    fs._exec(db, "INSERT INTO goals(title, origin, status, done_criteria) VALUES('B','backfilled','active',NULL)")
+    goalb = fs._rows(db, "SELECT id FROM goals WHERE title='B'")[0]["id"]
+    r6 = _run_handler("fact_goal_update", {"project": pdir, "goal_id": goalb, "status": "done"})
+    assert r6.get("ok") is True, r6
+    assert r6.get("warning"), f"expected backfill warning, got {r6}"
 
 
 def test_t14_goal_add_requires_done_criteria(tmp_path, monkeypatch):

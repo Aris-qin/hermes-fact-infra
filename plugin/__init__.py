@@ -356,7 +356,10 @@ def _h_fact_goal_update(args: Dict[str, Any], **kw: Any) -> str:
                 params.append(fs.now_iso())
             # 警告不拦截 B6：status→done 且 done_criteria 空
             if status == "done" and not (g.get("done_criteria") or done_criteria):
-                warning = "done_criteria 为空（回填豁免或未填），已放行"
+                if g.get("origin") in (None, "normal"):
+                    # K7 强制：normal goal 无判据不能直接 done（claude audit P1 2026-08-31）
+                    return _err("done_criteria 必填（K7）：goal 无完成判据不能标记 done")
+                warning = "done_criteria 为空（回填豁免 origin=backfilled），已放行"
         if title:
             sets.append("title=?")
             params.append(title)
