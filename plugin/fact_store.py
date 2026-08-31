@@ -409,6 +409,14 @@ def _migrate_v2_central(conn: sqlite3.Connection) -> None:
     try:
         conn.execute("BEGIN IMMEDIATE")
         if "project_registry" in _table_names(conn):
+            # Legacy central db must match v1 schema (journals + project_registry
+            # with expected columns) — do not blindly ALTER unknown structures
+            # (claude audit P1 2026-08-31: user_version=0 may be arbitrary structure).
+            pcols = {r[1] for r in conn.execute("PRAGMA table_info(project_registry)")}
+            if "db_path" not in pcols:
+                raise MigrationError(
+                    "中央库 project_registry 列结构异常（缺 db_path 列）—— 无法安全迁移，请人工检查"
+                )
             _step_central_1_to_2(conn)
         else:
             for ddl in _CENTRAL_TABLES.values():
