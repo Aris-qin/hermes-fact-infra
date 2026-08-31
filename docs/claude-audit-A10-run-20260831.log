@@ -1,0 +1,118 @@
+Based on my analysis of the migration code, here are the P0/P1 findings:
+
+## P0 Issues (Critical)
+
+### **P0-1: Empty string schema_version causes unhandled ValueError**
+**File:** plugin/fact_store.py:330-334
+
+**Issue:** When `meta.schema_version` is an empty string (not NULL), it passes the `is not None` check but crashes on `int()` conversion.
+
+**Minimal repro:**
+```python
+# Create v1 db with empty schema_version
+conn = sqlite3.connect("test.db")
+conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+conn.execute("INSERT INTO meta VALUES('schema_version', '')")
+conn.execute("CREATE TABLE tasks (id INTEGER)")
+conn.commit()
+conn.close()
+
+# This will crash with ValueError: invalid literal for int() with base 10: ''
+fs.init_project_db(".", "test")
+```
+
+**Fix needed:** Add `and row[0] != ''` or wrap `int()` in try-except more carefully.
+
+---
+
+### **P0-2: Race condition in backup creation allows file clobbering**
+**File:** plugin/fact_store.py:361-366
+
+**Issue:** Multiple concurrent migration attempts can overwrite each other's backups. The check `if not os.path.exists(backup_path)` is not atomic with the `shutil.copy2()` call.
+
+**Scenario:** Process A checks backup doesn't exist → Process B checks backup doesn't exist → Process A writes backup → Process B overwrites Process A's backup → Process A's migration fails → Process B's backup is now useless for Process A recovery.
+
+**Impact:** Backup safety net can be silently compromised in concurrent environments.
+
+---
+
+### **P0-3: user_version=0 case falls through to unhandled error**
+**File:** plugin/fact_store.py:342-359
+
+**Issue:** When a database has tables but `uv=0` (line 343 sets this for `tables == {"meta"}`), the code skips the early return at line 356-357 (`if uv >= SCHEMA_VERSION`) and hits line 358-359 which raises `MigrationError("未知 schema 版本: 0")`.
+
+**Minimal repro:**
+```python
+# Create db with only meta table, no schema_version
+conn = sqlite3.connect("test.db")
+conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+conn.commit()
+conn.close()
+
+# This raises: MigrationError("未知 schema 版本: 0")
+fs.init_project_db(".", "test")
+```
+
+**Expected:** Should either initialize as v2 (empty-ish db) or attempt migration from v1.
+
+---
+
+## P1 Issues (High Priority)
+
+### **P1-1: Lossy duplicate journal deletion**
+**File:** plugin/fact_store.py:399
+
+**Issue:** `DELETE FROM journals WHERE id NOT IN (SELECT MIN(id)...)` silently drops data from duplicate journal entries. If duplicates have different values in fields like `if_value`, `notes`, etc., this information is lost without warning.
+
+**Impact:** Data loss during central db migration. No merge strategy or user notification.
+
+---
+
+### **P1-2: Separate transaction for user_version convergence creates inconsistent window**
+**File:** plugin/fact_store.py:335-341
+
+**Issue:** The initial `BEGIN IMMEDIATE` → `_set_user_version()` → `commit()` creates a separate transaction before the main migration transaction (line 368). This means:
+1. `user_version` can be set while migration hasn't run
+2. If process crashes between line 338 and line 375, db has `user_version=1` but no v2 schema
+
+**Failure scenario:**
+```
+Process starts migration of v1 db (meta.schema_version=1, user_version=0)
+→ Line 338: commits user_version=1
+→ Line 368: begins main migration transaction
+→ CRASH before line 375
+Result: user_version=1, but goals/events tables don't exist
+```
+
+---
+
+### **P1-3: _step_1_to_1_1 UPDATE only affects existing rows, not future inserts**
+**File:** plugin/fact_store.py:300-303
+
+**Issue:** The comment says "downstream code can treat the column as populated" but the UPDATE only backfills existing rows. Future inserts without explicit `updated_at` will have NULL unless the application code sets it. The v2 schema creates the table with `DEFAULT (datetime('now'))` but this ALTER doesn't add a DEFAULT.
+
+**Impact:** Mixed data quality - migrated rows have updated_at, new rows might have NULL depending on insert code path.
+
+---
+
+### **P1-4: Row count validation doesn't catch column corruption**
+**File:** plugin/fact_store.py:372-373
+
+**Issue:** `_project_row_counts()` only validates that row counts are unchanged. It doesn't verify that:
+- New columns were added successfully
+- Existing column data wasn't corrupted
+- Indexes were created
+
+**Impact:** Silent data corruption could pass validation if row counts happen to match.
+
+---
+
+## Summary
+
+**Tests pass (8/8)** but critical edge cases are not covered:
+- Empty string schema_version (P0-1)
+- Concurrent migrations (P0-2)  
+- Empty-meta-only database (P0-3)
+- Central db duplicate handling (P1-1)
+
+**Recommendation:** Add validation for schema_version parsing, make backup creation atomic (use tempfile + rename), and handle the uv=0 case explicitly.

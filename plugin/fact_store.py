@@ -340,7 +340,18 @@ def _migrate_v2_project(conn: sqlite3.Connection, db_path: str) -> None:
                     conn.rollback()
                     raise MigrationError(f"schema 版本收敛失败: {exc}") from exc
             elif tables == {"meta"}:
-                uv = 0
+                # A db that only has the meta table (no schema_version row)
+                # is effectively empty/abandoned — treat as fresh: create v2
+                # schema in place (claude audit P0-3 fix, 2026-08-31).
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    _create_project_v2(conn)
+                    _set_user_version(conn, SCHEMA_VERSION)
+                    conn.commit()
+                except sqlite3.Error as exc:
+                    conn.rollback()
+                    raise MigrationError(f"schema 迁移失败: {exc}") from exc
+                return
             else:
                 raise MigrationError("无法确定项目库 schema 版本")
         elif not tables:
