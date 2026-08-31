@@ -1,0 +1,144 @@
+import importlib.util
+import json
+import os
+import sqlite3
+
+import pytest
+
+from plugin import fact_store as fs
+
+# __init__.py has side-effect-free module top-level (no load-time plugin ctx)
+_spec = importlib.util.spec_from_file_location("fact_plugin_mod", "plugin/__init__.py")
+_fact_plugin = importlib.util.module_from_spec(_spec)
+import sys
+sys.modules["fact_plugin_mod"] = _fact_plugin
+_spec.loader.exec_module(_fact_plugin)
+
+
+def _run_handler(name, args, **kw):
+    handler = _fact_plugin._TOOL_HANDLERS[name]
+    return json.loads(handler(args, **kw))
+
+
+def _fresh_project(tmp_path, monkeypatch):
+    """Make a fresh v2 project with FACT_INDEX_DB isolated."""
+    monkeypatch.setenv("FACT_INDEX_DB", str(tmp_path / "index.db"))
+    pdir = str(tmp_path / "proj")
+    os.makedirs(pdir, exist_ok=True)
+    db = fs.init_project_db(pdir, "proj")
+    fs.init_central_db()
+    fs._exec(fs.central_db_path(),
+             "INSERT OR REPLACE INTO project_registry(slug, db_path, name, updated_at) VALUES(?,?,?,?)",
+             ("proj", db, "proj", fs.now_iso()))
+    # write a phase_template so phase soft-constraint (K3) can be verified
+    import json as _json
+    fs._exec(db, "INSERT OR REPLACE INTO meta(key, value) VALUES('phase_template', ?)",
+             (_json.dumps(["建档", "方案", "迭代生成", "验证"]),))
+    fs._exec(db, "INSERT OR REPLACE INTO meta(key, value) VALUES('current_phase', '建档')")
+    return pdir
+
+
+def test_t9_phase_set_guard_and_soft_constraint(tmp_path, monkeypatch):
+    pdir = _fresh_project(tmp_path, monkeypatch)
+
+    # (a) 1 active goal + phase_set without confirm -> list returned, meta unchanged
+    r = _run_handler("fact_goal_add", {"project": pdir, "title": "G1",
+                                       "done_criteria": "done when X"})
+    assert r.get("ok") is True, r
+    goal_id = r["goal_id"]
+
+    r2 = _run_handler("fact_phase_set", {"project": pdir, "phase": "验证"})
+    assert r2.get("error"), f"expected guard error, got {r2}"
+    assert "active" in r2["error"].lower() or "confirm" in r2["error"].lower()
+    # current_phase 不变（仍是 fixture 预设的 建档）
+    meta = fs._rows(os.path.join(pdir, "fact.db"), "SELECT value FROM meta WHERE key='current_phase'")
+    assert meta and meta[0]["value"] == "建档", "current_phase should not change without confirm"
+
+    # (b) confirm=true -> meta updated + event recorded
+    r3 = _run_handler("fact_phase_set", {"project": pdir, "phase": "验证", "confirm": True})
+    assert r3.get("ok") is True, r3
+    meta = fs._rows(os.path.join(pdir, "fact.db"), "SELECT value FROM meta WHERE key='current_phase'")
+    assert meta and meta[0]["value"] == "验证"
+    events = fs._rows(os.path.join(pdir, "fact.db"), "SELECT * FROM events WHERE text LIKE 'phase:%'")
+    assert events, "phase change event should exist"
+
+    # (c) soft constraint: phase not in template -> warning + execution succeeds
+    r4 = _run_handler("fact_phase_set", {"project": pdir, "phase": "不存在阶段", "confirm": True})
+    assert r4.get("ok") is True, r4
+    assert r4.get("warning"), f"expected warning for out-of-template phase, got {r4}"
+    meta = fs._rows(os.path.join(pdir, "fact.db"), "SELECT value FROM meta WHERE key='current_phase'")
+    assert meta[0]["value"] == "不存在阶段"
+
+
+def test_t10_goal_update_closure(tmp_path, monkeypatch):
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    db = os.path.join(pdir, "fact.db")
+
+    r = _run_handler("fact_goal_add", {"project": pdir, "title": "G1",
+                                       "done_criteria": "done when X"})
+    goal_id = r["goal_id"]
+
+    # attach an open task to the goal
+    fs._exec(db, "INSERT INTO tasks(title, goal_id, status) VALUES(?,?,?)",
+             ("open task", goal_id, "todo"))
+
+    # (a) status=done without confirm -> list returned, no change
+    r2 = _run_handler("fact_goal_update", {"project": pdir, "goal_id": goal_id, "status": "done"})
+    assert r2.get("error"), f"expected closure error, got {r2}"
+    assert "未收尾" in r2.get("error", "") or "confirm" in r2.get("error", "").lower()
+    g = fs._rows(db, "SELECT * FROM goals WHERE id=?", (goal_id,))[0]
+    assert g["status"] == "active" and g["completed_at"] is None
+
+    # (c) confirm=true -> closed + completed_at + event
+    r3 = _run_handler("fact_goal_update", {"project": pdir, "goal_id": goal_id,
+                                           "status": "done", "confirm": True})
+    assert r3.get("ok") is True, r3
+    g = fs._rows(db, "SELECT * FROM goals WHERE id=?", (goal_id,))[0]
+    assert g["status"] == "done" and g["completed_at"] is not None
+    events = fs._rows(db, "SELECT * FROM events WHERE goal_id=? AND text LIKE '%status%'", (goal_id,))
+    assert events, "status-change event should exist"
+
+    # (b) status->done with done_criteria empty on a fresh goal -> warning + execute
+    r4 = _run_handler("fact_goal_add", {"project": pdir, "title": "G2", "done_criteria": "ok"})
+    goal2 = r4["goal_id"]
+    fs._exec(db, "UPDATE goals SET done_criteria=NULL WHERE id=?", (goal2,))
+    r5 = _run_handler("fact_goal_update", {"project": pdir, "goal_id": goal2, "status": "done"})
+    assert r5.get("ok") is True, r5
+    assert r5.get("warning"), f"expected warning for missing done_criteria, got {r5}"
+    g2 = fs._rows(db, "SELECT * FROM goals WHERE id=?", (goal2,))[0]
+    assert g2["status"] == "done"
+
+
+def test_t14_goal_add_requires_done_criteria(tmp_path, monkeypatch):
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    r = _run_handler("fact_goal_add", {"project": pdir, "title": "no-criteria"})
+    assert r.get("error"), f"expected missing done_criteria error, got {r}"
+    assert "done_criteria" in r["error"]
+
+
+def test_t14_goal_query_detail(tmp_path, monkeypatch):
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    db = os.path.join(pdir, "fact.db")
+    r = _run_handler("fact_goal_add", {"project": pdir, "title": "G1", "done_criteria": "X"})
+    goal_id = r["goal_id"]
+    fs._exec(db, "INSERT INTO tasks(title, goal_id, status) VALUES(?,?,?)",
+             ("linked task", goal_id, "todo"))
+    r2 = _run_handler("fact_query", {"project": pdir, "goal_id": goal_id})
+    assert r2.get("ok") is True, r2
+    assert len(r2["tasks"]) == 1 and r2["tasks"][0]["title"] == "linked task"
+    assert r2["goal"]["id"] == goal_id
+
+
+def test_t14_note_add_refs_validation(tmp_path, monkeypatch):
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    # valid refs
+    r = _run_handler("fact_note_add", {"project": pdir, "text": "note1",
+                                       "refs": json.dumps([{"type": "file", "value": "a.md"}])})
+    assert r.get("ok") is True, r
+    # invalid refs type
+    r2 = _run_handler("fact_note_add", {"project": pdir, "text": "note2",
+                                        "refs": json.dumps([{"type": "bad", "value": "x"}])})
+    assert r2.get("error") and "越界" in r2.get("error", ""), r2
+    # non-json refs
+    r3 = _run_handler("fact_note_add", {"project": pdir, "text": "note3", "refs": "not-json"})
+    assert r3.get("error"), r3

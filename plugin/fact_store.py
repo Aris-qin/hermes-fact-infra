@@ -58,6 +58,7 @@ _PROJECT_TABLES = {
             status TEXT DEFAULT 'todo',
             priority TEXT DEFAULT 'medium',
             notes TEXT,
+            goal_id INTEGER,
             completed_at TEXT,
             created_at TEXT DEFAULT (datetime('now')),
             updated_at TEXT DEFAULT (datetime('now'))
@@ -85,6 +86,7 @@ _PROJECT_TABLES = {
             severity TEXT DEFAULT 'medium',
             hypothesis TEXT,
             workaround TEXT,
+            goal_id INTEGER,
             resolved_at TEXT,
             created_at TEXT DEFAULT (datetime('now')),
             updated_at TEXT DEFAULT (datetime('now'))
@@ -101,6 +103,7 @@ _PROJECT_TABLES = {
             verdict TEXT DEFAULT 'pending',
             run_at TEXT,
             notes TEXT,
+            goal_id INTEGER,
             created_at TEXT DEFAULT (datetime('now')),
             updated_at TEXT DEFAULT (datetime('now'))
         )
@@ -515,8 +518,8 @@ def resolve_project_db(project: str, cwd: str = "") -> Optional[str]:
 
 def status_of(db_path: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
-    # Whitelist tables to prevent SQL injection
-    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+    # Whitelist tables to prevent SQL injection (K1: +goals/events in v2)
+    allowed_tables = ["tasks", "decisions", "issues", "experiments", "goals", "events"]
     for table in allowed_tables:
         try:
             out[table] = _rows(db_path, f"SELECT COUNT(*) AS n FROM {table}")[0]["n"]
@@ -530,8 +533,8 @@ def status_of(db_path: str) -> Dict[str, Any]:
 
 
 def _recent(db_path: str, table: str, limit: int = 5) -> List[Dict[str, Any]]:
-    # Whitelist tables to prevent SQL injection
-    allowed_tables = ["tasks", "decisions", "issues", "experiments"]
+    # Whitelist tables to prevent SQL injection (K1: +goals/events in v2)
+    allowed_tables = ["tasks", "decisions", "issues", "experiments", "goals", "events"]
     if table not in allowed_tables:
         return []
     order_col = "updated_at" if table != "experiments" else "updated_at"

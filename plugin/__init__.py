@@ -97,27 +97,86 @@ def _h_fact_status(args: Dict[str, Any], **kw: Any) -> str:
         return _err(err)
     try:
         status = fs.status_of(db_path)
+        # §6.7: 当前位置段
+        meta_rows = fs._rows(db_path, "SELECT key, value FROM meta")
+        meta = {r["key"]: r["value"] for r in meta_rows}
+        current_phase = meta.get("current_phase")
+        phase_template = None
+        if meta.get("phase_template"):
+            import json as _json
+            try:
+                phase_template = _json.loads(meta["phase_template"])
+            except Exception:
+                phase_template = None
+        recent_events = fs._rows(
+            db_path, "SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT 3"
+        )
+        # §6.7: goals 段（全部 active + 各 phase done 计数）
+        active_goals = fs._rows(
+            db_path, "SELECT id, title, phase, done_criteria, position FROM goals "
+            "WHERE status='active' ORDER BY COALESCE(position, 999), id"
+        )
+        done_by_phase = fs._rows(
+            db_path, "SELECT phase, COUNT(*) AS n FROM goals WHERE status='done' GROUP BY phase"
+        )
+        # §6.7: 交叉校验警告（phase 与 goal 状态脱钩）
+        warning = None
+        if current_phase and active_goals:
+            active_phases = {g["phase"] for g in active_goals if g["phase"]}
+            # 简单判据：active goals 的 phase 都早于当前 phase 时提示脱钩
+            if phase_template and active_phases:
+                try:
+                    cur_idx = phase_template.index(current_phase)
+                    stuck = [p for p in active_phases if p in phase_template and phase_template.index(p) < cur_idx]
+                    if stuck:
+                        warning = f"存在更早 phase 的 active goals（未推进）: {', '.join(sorted(stuck))}"
+                except ValueError:
+                    pass
+        location = {
+            "current_phase": current_phase,
+            "phase_template": phase_template,
+            "recent_events": recent_events,
+        }
+        goals_section = {
+            "active_goals": active_goals,
+            "done_by_phase": done_by_phase,
+        }
     except Exception as exc:
         return _err(f"读取状态失败: {exc}")
-    return _ok(db_path=db_path, summary=status)
+    return _ok(db_path=db_path, summary=status, location=location, goals=goals_section, warning=warning)
 
 
 def _h_fact_query(args: Dict[str, Any], **kw: Any) -> str:
     db_path, err = _resolve(args, kw)
     if err:
         return _err(err)
-    table, err2 = _need(args, "table")
-    if err2:
-        return _err(err2)
-    if table not in ("tasks", "decisions", "issues", "experiments", "meta"):
-        return _err(f"未知表: {table}（可用 tasks/decisions/issues/experiments/meta）")
-    limit = int(args.get("limit") or 50)
-    limit = max(1, min(limit, 200))
-    try:
-        rows = fs._rows(db_path, f"SELECT * FROM {table} LIMIT ?", (limit,))
-    except Exception as exc:
-        return _err(f"查询失败: {exc}")
-    return _ok(db_path=db_path, table=table, count=len(rows), rows=rows)
+    # §6.8: 白名单 + goals/events (K1)
+    if table := (args.get("table") or "").strip():
+        if table not in ("tasks", "decisions", "issues", "experiments", "meta", "goals", "events"):
+            return _err(f"未知表: {table}（可用 tasks/decisions/issues/experiments/meta/goals/events）")
+        limit = int(args.get("limit") or 50)
+        limit = max(1, min(limit, 200))
+        try:
+            rows = fs._rows(db_path, f"SELECT * FROM {table} LIMIT ?", (limit,))
+        except Exception as exc:
+            return _err(f"查询失败: {exc}")
+        return _ok(db_path=db_path, table=table, count=len(rows), rows=rows)
+    # §6.8: goal_id 明细分支（K1）
+    if goal_id := args.get("goal_id"):
+        try:
+            goal = fs._rows(db_path, "SELECT * FROM goals WHERE id=?", (goal_id,))
+            if not goal:
+                return _err(f"goal_id 不存在: {goal_id}")
+            tasks = fs._rows(db_path, "SELECT * FROM tasks WHERE goal_id=? ORDER BY id", (goal_id,))
+            issues = fs._rows(db_path, "SELECT * FROM issues WHERE goal_id=? ORDER BY id", (goal_id,))
+            experiments = fs._rows(db_path, "SELECT * FROM experiments WHERE goal_id=? ORDER BY id", (goal_id,))
+            subgoals = fs._rows(db_path, "SELECT * FROM goals WHERE parent_goal_id=? ORDER BY id", (goal_id,))
+            events = fs._rows(db_path, "SELECT * FROM events WHERE goal_id=? ORDER BY id", (goal_id,))
+        except Exception as exc:
+            return _err(f"goal 明细查询失败: {exc}")
+        return _ok(db_path=db_path, goal=goal[0], tasks=tasks, issues=issues,
+                   experiments=experiments, subgoals=subgoals, events=events)
+    return _err("缺少参数: table 或 goal_id")
 
 
 def _h_fact_index(args: Dict[str, Any], **kw: Any) -> str:
@@ -192,6 +251,201 @@ def _h_fact_archive(args: Dict[str, Any], **kw: Any) -> str:
     except Exception as exc:
         return _err(f"归档失败: {exc}")
     return _ok(message=f"项目已标记 archived: {slug}")
+
+
+def _h_fact_goal_add(args: Dict[str, Any], **kw: Any) -> str:
+    db_path, err = _resolve(args, kw)
+    if err:
+        return _err(err)
+    title, err2 = _need(args, "title")
+    if err2:
+        return _err(err2)
+    done_criteria, err3 = _need(args, "done_criteria")
+    if err3:
+        return _err(err3)
+    parent_goal_id = args.get("parent_goal_id")
+    position = args.get("position")
+    phase = (args.get("phase") or "").strip() or None
+    try:
+        if parent_goal_id is not None:
+            rows = fs._rows(db_path, "SELECT id FROM goals WHERE id=?", (parent_goal_id,))
+            if not rows:
+                return _err(f"parent_goal_id 不存在: {parent_goal_id}")
+        if position is None:
+            row = fs._rows(
+                db_path,
+                "SELECT COALESCE(MAX(position), 0) + 1 AS next_pos FROM goals WHERE parent_goal_id IS ?",
+                (parent_goal_id,),
+            )
+            position = row[0]["next_pos"]
+        if phase:
+            templates = fs._rows(db_path, "SELECT value FROM meta WHERE key='phase_template'")
+            if templates and templates[0]["value"]:
+                import json as _json
+                try:
+                    tmpl = _json.loads(templates[0]["value"])
+                except Exception:
+                    tmpl = []
+                if phase not in tmpl:
+                    pass  # 软约束 K3：警告放行（handler 层以下返回 warning 字段）
+        fs._exec(
+            db_path,
+            "INSERT INTO goals(title, done_criteria, status, parent_goal_id, phase, position, origin) "
+            "VALUES(?,?,?,?,?,?, 'normal')",
+            (title, done_criteria, "active", parent_goal_id, phase, position),
+        )
+        goal_id = fs._rows(db_path, "SELECT last_insert_rowid() AS id")[0]["id"]
+        # 自动记 events（§6.1）
+        fs._exec(
+            db_path,
+            "INSERT INTO events(goal_id, phase, text) VALUES(?,?,?)",
+            (goal_id, phase, f"goal 创建: {title}"),
+        )
+        fs.touch_activity(db_path)
+    except Exception as exc:
+        return _err(f"goal 创建失败: {exc}")
+    return _ok(goal_id=goal_id, title=title, done_criteria=done_criteria, phase=phase,
+               position=position, message="goal 已创建")
+
+
+def _h_fact_goal_update(args: Dict[str, Any], **kw: Any) -> str:
+    db_path, err = _resolve(args, kw)
+    if err:
+        return _err(err)
+    goal_id = args.get("goal_id")
+    if goal_id is None:
+        return _err("缺少必填参数: goal_id")
+    status = (args.get("status") or "").strip()
+    title = (args.get("title") or "").strip()
+    done_criteria = (args.get("done_criteria") or "").strip()
+    phase = (args.get("phase") or "").strip()
+    confirm = bool(args.get("confirm"))
+    try:
+        rows = fs._rows(db_path, "SELECT * FROM goals WHERE id=?", (goal_id,))
+        if not rows:
+            return _err(f"goal_id 不存在: {goal_id}")
+        g = rows[0]
+        warning = None
+        # 闭环检查 C8：status→done/abandoned 时未收尾项拦截
+        if status in ("done", "abandoned") and not confirm:
+            open_items = []
+            for tbl in ("tasks", "issues"):
+                cols = {r[1] for r in fs._get_conn(db_path).execute(f"PRAGMA table_info({tbl})")}
+                if "goal_id" not in cols:
+                    continue
+                rws = fs._rows(db_path, f"SELECT id, title, status FROM {tbl} WHERE goal_id=?", (goal_id,))
+                for r in rws:
+                    if r["status"] in ("open", "todo", "doing", "blocked"):
+                        open_items.append(f"{tbl}#{r['id']} {r['title']} ({r['status']})")
+            exp = fs._rows(db_path, "SELECT id, name, verdict FROM experiments WHERE goal_id=?", (goal_id,))
+            for r in exp:
+                if r["verdict"] == "pending":
+                    open_items.append(f"experiments#{r['id']} {r['name']} (pending)")
+            if open_items:
+                return _err(
+                    "goal 有未收尾项，需 confirm=true 关闭。未收尾: " + " | ".join(open_items[:10])
+                )
+        sets, params = [], []
+        if status:
+            if status not in ("active", "done", "abandoned"):
+                return _err(f"非法 status: {status}")
+            sets.append("status=?")
+            params.append(status)
+            if status in ("done", "abandoned"):
+                sets.append("completed_at=?")
+                params.append(fs.now_iso())
+            # 警告不拦截 B6：status→done 且 done_criteria 空
+            if status == "done" and not (g.get("done_criteria") or done_criteria):
+                warning = "done_criteria 为空（回填豁免或未填），已放行"
+        if title:
+            sets.append("title=?")
+            params.append(title)
+        if done_criteria:
+            sets.append("done_criteria=?")
+            params.append(done_criteria)
+        if phase:
+            sets.append("phase=?")
+            params.append(phase)
+        if sets:
+            params.append(goal_id)
+            fs._exec(db_path, f"UPDATE goals SET {', '.join(sets)} WHERE id=?", params)
+            fs._exec(db_path, "INSERT INTO events(goal_id, text) VALUES(?,?)",
+                     (goal_id, f"goal status 变更: {status or 'update'}"))
+            fs.touch_activity(db_path)
+    except Exception as exc:
+        return _err(f"goal 更新失败: {exc}")
+    return _ok(goal_id=goal_id, message="goal 已更新", warning=warning)
+
+
+def _h_fact_phase_set(args: Dict[str, Any], **kw: Any) -> str:
+    db_path, err = _resolve(args, kw)
+    if err:
+        return _err(err)
+    phase, err2 = _need(args, "phase")
+    if err2:
+        return _err(err2)
+    confirm = bool(args.get("confirm"))
+    try:
+        # 软守卫 K13：存在 active goals 且无 confirm → 拒绝并返回清单
+        active = fs._rows(db_path, "SELECT id, title, phase FROM goals WHERE status='active' ORDER BY id")
+        if active and not confirm:
+            return _err(
+                f"存在 {len(active)} 个 active goals，需 confirm=true 才可改 phase。active: "
+                + " | ".join(f"#{g['id']} {g['title']}" for g in active[:10])
+            )
+        old = fs._rows(db_path, "SELECT value FROM meta WHERE key='current_phase'")
+        old_phase = old[0]["value"] if old else None
+        warning = None
+        templates = fs._rows(db_path, "SELECT value FROM meta WHERE key='phase_template'")
+        if templates and templates[0]["value"]:
+            import json as _json
+            try:
+                tmpl = _json.loads(templates[0]["value"])
+            except Exception:
+                tmpl = []
+            if phase not in tmpl:
+                warning = f"phase 不在模板中: {phase}（模板: {'/'.join(tmpl)}）"
+        fs._exec(db_path, "INSERT OR REPLACE INTO meta(key, value) VALUES('current_phase', ?)", (phase,))
+        fs._exec(db_path, "INSERT INTO events(phase, text) VALUES(?,?)",
+                 (old_phase, f"phase: {old_phase} → {phase}"))
+        fs.touch_activity(db_path)
+    except Exception as exc:
+        return _err(f"phase 设置失败: {exc}")
+    return _ok(message="current_phase 已更新", phase=phase, old_phase=old_phase, warning=warning)
+
+
+def _h_fact_note_add(args: Dict[str, Any], **kw: Any) -> str:
+    db_path, err = _resolve(args, kw)
+    if err:
+        return _err(err)
+    text, err2 = _need(args, "text")
+    if err2:
+        return _err(err2)
+    goal_id = args.get("goal_id")
+    refs = args.get("refs")
+    import json as _json
+    if refs is not None:
+        try:
+            parsed = _json.loads(refs) if isinstance(refs, str) else refs
+            if not isinstance(parsed, list):
+                return _err("refs 必须是 JSON 数组")
+            for item in parsed:
+                if not isinstance(item, dict) or item.get("type") not in ("file", "decision_key", "issue_key", "task_id"):
+                    return _err(f"refs 项越界: {item}（type 须 file/decision_key/issue_key/task_id）")
+            refs_text = _json.dumps(parsed, ensure_ascii=False)
+        except Exception as exc:
+            return _err(f"refs 非法 JSON: {exc}")
+    else:
+        refs_text = None
+    try:
+        phase_row = fs._rows(db_path, "SELECT value FROM meta WHERE key='current_phase'")
+        phase = phase_row[0]["value"] if phase_row else None
+        fs._exec(db_path, "INSERT INTO events(goal_id, phase, text, refs) VALUES(?,?,?,?)",
+                 (goal_id, phase, text, refs_text))
+        fs.touch_activity(db_path)
+    except Exception as exc:
+        return _err(f"note 写入失败: {exc}")
+    return _ok(message="note 已记录", text=text, phase=phase)
 
 
 def _h_fact_task_add(args: Dict[str, Any], **kw: Any) -> str:
@@ -433,11 +687,12 @@ def _schemas() -> List[Dict[str, Any]]:
             {"project": _P_PROJECT}, ["project"],
         ),
         _schema(
-            "fact_query", "通用查询项目 fact.db 的表内容",
+            "fact_query", "通用查询项目 fact.db 的表内容 / goal 明细",
             {"project": _P_PROJECT,
-             "table": {**_P_STR, "description": "tasks/decisions/issues/experiments/meta"},
+             "table": {**_P_STR, "description": "tasks/decisions/issues/experiments/meta/goals/events"},
+             "goal_id": {"type": "integer", "description": "给定查 goal 明细（挂接任务/子目标/事件）"},
              "limit": {"type": "integer", "description": "最多返回行数(1-200)"}},
-            ["project", "table"],
+            ["project"],
         ),
         _schema(
             "fact_index", "中央索引总览：所有注册项目 + journals 列表",
@@ -453,6 +708,40 @@ def _schemas() -> List[Dict[str, Any]]:
         _schema(
             "fact_archive", "将项目标记为 archived（移出活跃视图）",
             {"project": _P_PROJECT}, ["project"],
+        ),
+        _schema(
+            "fact_goal_add", "记录一条目标（goal），两层封顶 goal→subgoal",
+            {"project": _P_PROJECT,
+             "title": {**_P_STR, "description": "目标标题"},
+             "done_criteria": {**_P_STR, "description": "完成判据（必填;回填豁免走 origin=backfilled）"},
+             "parent_goal_id": {"type": "integer", "description": "父 goal id（可选）"},
+             "phase": {**_P_STR, "description": "归属 phase（可选，须在模板内，否则警告放行）"},
+             "position": {"type": "integer", "description": "同 parent 下排序（缺省=max+1）"}},
+            ["project", "title", "done_criteria"],
+        ),
+        _schema(
+            "fact_goal_update", "更新目标状态/标题/判据（闭环检查：有未收尾项需 confirm）",
+            {"project": _P_PROJECT,
+             "goal_id": {"type": "integer"},
+             "status": {**_P_STR, "description": "active/done/abandoned"},
+             "title": _P_STR, "done_criteria": _P_STR, "phase": _P_STR,
+             "confirm": {"type": "boolean", "description": "强制关闭未收尾项"}},
+            ["project", "goal_id"],
+        ),
+        _schema(
+            "fact_phase_set", "设置项目当前阶段（meta.current_phase 唯一真源）",
+            {"project": _P_PROJECT,
+             "phase": {**_P_STR, "description": "阶段名（如 验证/修回）"},
+             "confirm": {"type": "boolean", "description": "存在 active goals 时需 confirm"}},
+            ["project", "phase"],
+        ),
+        _schema(
+            "fact_note_add", "记录一条进展笔记（events 表，支持 refs 关联）",
+            {"project": _P_PROJECT,
+             "text": {**_P_STR, "description": "笔记内容"},
+             "goal_id": {"type": "integer"},
+             "refs": {**_P_STR, "description": "JSON 数组 [{\"type\":\"file|decision_key|issue_key|task_id\",\"value\":...}]"}},
+            ["project", "text"],
         ),
         _schema(
             "fact_task_add", "记录一条项目任务事实（todo）",
@@ -540,6 +829,10 @@ _TOOL_HANDLERS: Dict[str, Callable[[Dict[str, Any]], str]] = {
     "fact_index": _h_fact_index,
     "fact_rebind": _h_fact_rebind,
     "fact_archive": _h_fact_archive,
+    "fact_goal_add": _h_fact_goal_add,
+    "fact_goal_update": _h_fact_goal_update,
+    "fact_phase_set": _h_fact_phase_set,
+    "fact_note_add": _h_fact_note_add,
     "fact_task_add": _h_fact_task_add,
     "fact_task_update": _h_fact_task_update,
     "fact_decision_add": _h_fact_decision_add,
