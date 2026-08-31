@@ -98,7 +98,14 @@ def registry_entries(index_db: str) -> dict:
 
 
 def _resolve(p: Path) -> str:
-    """Canonical path for db_path comparison (tolerates trailing slack)."""
+    """Canonical path for db_path comparison.
+
+    resolve() (symlink-following) is intentional and applied to BOTH sides
+    of the comparison — scanned dir and registry db_path — so a symlinked
+    project and its real path always compare equal (claude audit P1.1
+    flagged a false-negative here, but the repro was wrong: with both
+    sides canonicalized there is no mismatch to resolve).
+    """
     return str(p.resolve())
 
 
@@ -201,23 +208,24 @@ def extract_goals(pmd_path: Path):
 def init_project(pdir: Path, slug: str, name: str, fact_store) -> str:
     """Init a project db + register in central index. Returns db_path.
 
-    Uses the plugin's storage layer directly (same semantics as fact_init
-    tool) so tests can monkeypatch FACT_INDEX_DB / FACT_PROJECTS_ROOT.
+    Delegates to fact_store.ensure_project (idempotent init + registry
+    upsert) per tech-plan §7 — the previously hand-rolled duplicate of
+    that logic was removed 2026-08-31 (audit follow-up).
     """
-    db = fact_store.init_project_db(str(pdir), slug)
-    fact_store.init_central_db()
-    fact_store._exec(
-        fact_store.central_db_path(),
-        "INSERT INTO project_registry(slug, db_path, name, updated_at) VALUES(?,?,?,?) "
-        "ON CONFLICT(slug) DO UPDATE SET db_path=excluded.db_path, name=excluded.name, updated_at=excluded.updated_at",
-        (slug, db, name or slug, fact_store.now_iso()),
-    )
-    return db
+    return fact_store.ensure_project(str(pdir), slug, name or slug)
 
 
 def seed_goals(db_path: str, goals: list, fact_store) -> None:
-    """Insert backfilled goals (origin='backfilled', done_criteria NULL)."""
+    """Insert backfilled goals (origin='backfilled', done_criteria NULL).
+
+    Idempotent (claude audit P2.2): goals.title has no UNIQUE constraint,
+    so re-running apply on the same project would duplicate rows — skip
+    titles already present instead.
+    """
+    existing = {r["title"] for r in fact_store._rows(db_path, "SELECT title FROM goals")}
     for title, status in goals:
+        if title in existing:
+            continue
         fact_store._exec(
             db_path,
             "INSERT INTO goals(title, status, origin, done_criteria) VALUES(?,?, 'backfilled', NULL)",
@@ -288,9 +296,6 @@ def main(argv=None) -> int:
         return 2
     archive_set = {s.strip() for s in args.archive.split(",") if s.strip()}
 
-    # fresh registry snapshot for apply-time idempotence guard
-    reg = registry_entries(fact_store.central_db_path())
-
     done, skipped, failed = [], [], []
     for r in rows:
         if r["slug"] not in only:
@@ -298,9 +303,11 @@ def main(argv=None) -> int:
         if r["status"] != "candidate":
             skipped.append((r["slug"], r["status"]))
             continue
-        # idempotence guard: re-check registry at apply time (race +
-        # protects against slug-vs-path registration done between
-        # preview and apply, e.g. the multiparticle-sim case)
+        # idempotence guard (claude audit P1.2): re-read registry for EVERY
+        # slug — an earlier slug in this batch may have just written a path
+        # that collides (two nested dirs, same fact.db), which a pre-loop
+        # snapshot would miss
+        reg = registry_entries(fact_store.central_db_path())
         still = find_registered(reg, r["slug"], Path(r["path"]))
         if still:
             skipped.append((r["slug"], f"skip (already registered as {still[0]})"))

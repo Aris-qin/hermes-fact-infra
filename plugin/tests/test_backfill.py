@@ -179,6 +179,46 @@ def test_b8_apply_idempotent_guard(fake_root, monkeypatch, tmp_path):
     assert n == 0, "apply must not insert a row for an already-registered project"
 
 
+def test_b9_apply_path_match_guard(fake_root, monkeypatch, tmp_path):
+    """Apply-time guard must also catch path-hits (P2.1): --apply --only
+    multiparticle when registry holds 'multiparticle-sim' at the same
+    fact.db path → skipped, zero new rows, project db untouched."""
+    nested = fake_root / "parent-sim" / "multiparticle"
+    nested.mkdir(parents=True)
+    db_bytes = b"SQLite format 3\x00" + b"\x00" * 100
+    (nested / "fact.db").write_bytes(db_bytes)
+    (nested / "progress.md").write_text("# MP\n\n## Now\n### G\n", encoding="utf-8")
+
+    index = fake_root / "index.db"
+    conn = sqlite3.connect(index)
+    conn.execute(
+        "CREATE TABLE project_registry (slug TEXT PRIMARY KEY, db_path TEXT NOT NULL, status TEXT DEFAULT 'active')"
+    )
+    conn.execute(
+        "INSERT INTO project_registry(slug, db_path, status) VALUES('multiparticle-sim', ?, 'active')",
+        (str(nested / "fact.db"),),
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("FACT_INDEX_DB", str(index))
+    monkeypatch.setenv("FACT_PROJECTS_ROOT", str(tmp_path))
+
+    rc = br.main(["--projects-root", str(fake_root), "--apply", "--only", "multiparticle"])
+    assert rc == 0
+
+    conn = sqlite3.connect(index)
+    n_sim = conn.execute(
+        "SELECT COUNT(*) FROM project_registry WHERE slug='multiparticle-sim'"
+    ).fetchone()[0]
+    n_mp = conn.execute(
+        "SELECT COUNT(*) FROM project_registry WHERE slug='multiparticle'"
+    ).fetchone()[0]
+    conn.close()
+    assert n_sim == 1 and n_mp == 0, "path-hit must be skipped at apply time, no new row"
+    assert (nested / "fact.db").read_bytes() == db_bytes, "existing project db must not be re-inited"
+
+
 def test_guess_category():
     assert br.guess_category("cell-therapy-review") == "review"
     assert br.guess_category("magnetic-coil-control") == "engineering"

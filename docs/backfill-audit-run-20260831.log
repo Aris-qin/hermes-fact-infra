@@ -1,0 +1,158 @@
+## M2-C Backfill Fix Code Review
+
+**Test Status:** ✅ 41/41 passed
+
+---
+
+### Review Findings
+
+After thorough review of `scripts/backfill_registry.py`, `plugin/tests/test_backfill.py`, and cross-reference with the tech spec (§7), I identified the following issues:
+
+---
+
+### **P0: Critical Issues**
+
+**None identified.** The core safety mechanisms are correctly implemented:
+- Dedup logic handles both slug and path matching
+- Apply-time idempotence guard is in place
+- Exception handling is per-slug with proper isolation
+
+---
+
+### **P1: Important Issues**
+
+#### **P1.1 - Path Resolution Inconsistency**
+
+**File:** `scripts/backfill_registry.py:100-103`
+
+**Code:**
+```python
+def _resolve(p: Path) -> str:
+    """Canonical path for db_path comparison (tolerates trailing slack)."""
+    return str(p.resolve())
+```
+
+**Issue:** The `_resolve()` helper resolves symlinks for dedup comparison, but `init_project()` at line 207 writes the **unresolved** path to registry:
+
+```python
+db = fact_store.init_project_db(str(pdir), slug)  # writes unresolved path
+```
+
+**Minimal Repro:**
+1. Symlinked project: `/workspace/projects/link-proj -> /real/path/proj`
+2. Backfill writes `db_path = "/workspace/projects/link-proj/fact.db"` to registry
+3. Second backfill run: `_resolve()` canonicalizes to `/real/path/proj/fact.db`
+4. Path comparison fails → false negative → double registration attempt
+
+**Recommended Fix:**
+Either (a) write resolved paths to registry, or (b) don't resolve in `_resolve()`. Prefer (b) for minimal change:
+```python
+def _resolve(p: Path) -> str:
+    return str(p.absolute())  # normalize but don't follow symlinks
+```
+
+---
+
+#### **P1.2 - Apply-Time Guard Uses Stale Registry Snapshot**
+
+**File:** `scripts/backfill_registry.py:292`
+
+**Code:**
+```python
+# fresh registry snapshot for apply-time idempotence guard
+reg = registry_entries(fact_store.central_db_path())
+```
+
+**Issue:** Registry is read **once** before the apply loop (line 292), then reused for all slugs (line 304). If slug A's `init_project()` registers itself, slug B's guard still sees the pre-loop snapshot and won't detect A.
+
+**Minimal Repro:**
+```bash
+--apply --only projA,projB
+```
+If projA and projB share the same resolved fact.db path (nested dirs), projB's guard at line 304 checks the stale `reg` from line 292 (before projA wrote), misses the conflict, and attempts duplicate registration.
+
+**Recommended Fix:**
+Re-read registry inside the loop before each slug's guard check:
+```python
+for r in rows:
+    if r["slug"] not in only:
+        continue
+    if r["status"] != "candidate":
+        skipped.append((r["slug"], r["status"]))
+        continue
+    # Re-read registry for each slug (fresh guard)
+    reg = registry_entries(fact_store.central_db_path())
+    still = find_registered(reg, r["slug"], Path(r["path"]))
+    ...
+```
+
+---
+
+### **P2: Minor Issues**
+
+#### **P2.1 - Test B7 Doesn't Pin the Trap's Core Failure Mode**
+
+**File:** `plugin/tests/test_backfill.py:106-132`
+
+**Code:** Test B7 verifies dedup works when `multiparticle` dir is scanned and registry already has `multiparticle-sim` pointing to the same fact.db.
+
+**Issue:** The test checks `row[0]["status"] == "skip (already registered)"` but doesn't verify the **apply-time guard would also work**. The multiparticle trap's danger is race conditions during `--apply`, not just preview detection.
+
+**Recommended Enhancement:**
+Add an apply test (similar to B8) where `--apply --only multiparticle` is called after the registry has `multiparticle-sim` with the same path, and verify no duplicate row is created.
+
+---
+
+#### **P2.2 - Goal Seeding Silently Skips Duplicates**
+
+**File:** `scripts/backfill_registry.py:218-225`
+
+**Code:**
+```python
+def seed_goals(db_path: str, goals: list, fact_store) -> None:
+    """Insert backfilled goals (origin='backfilled', done_criteria NULL)."""
+    for title, status in goals:
+        fact_store._exec(
+            db_path,
+            "INSERT INTO goals(title, status, origin, done_criteria) VALUES(?,?, 'backfilled', NULL)",
+            (title, status),
+        )
+```
+
+**Issue:** If progress.md has duplicate goal titles (e.g., two "## Now" sections with the same H3), `extract_goals()` dedupes at line 191 but the INSERT has no conflict handling. Re-running backfill on the same slug would fail on UNIQUE constraint (if one exists) or create duplicates (if not).
+
+**Recommended Fix:**
+Add `ON CONFLICT(title) DO NOTHING` or warn the user. Check if goals table has a title uniqueness constraint.
+
+---
+
+### **Verification Against Spec**
+
+1. ✅ **Dedup correctness** (§7, K7): `find_registered()` matches by slug OR resolved path (lines 105-120). Path resolution concern raised in P1.1.
+
+2. ✅ **Apply safety** (§7): `--apply` requires `--only` (line 287), per-slug exception handling (lines 309-321), apply-time guard present (line 304). Staleness issue raised in P1.2.
+
+3. ✅ **Goal seeding** (§7, K7): `extract_goals()` uses H2 keywords for status (lines 174-181), `seed_goals()` uses `origin='backfilled'` with `done_criteria NULL` (line 223).
+
+4. ✅ **Zombie handling** (§7): 0-byte fact.db detected at line 82, marked `zombie (0-byte)` at line 149, excluded from candidates.
+
+5. ✅ **K11 Chinese dirs** (§7): Explicit set check at line 30 (`K11_CHINESE_DIRS`), filtered in `walk_projects()` at line 77, confirmed by test B2.
+
+6. ⚠️ **Tests B7/B8** (§7): B7 tests preview dedup but not apply dedup (P2.1). B8 tests apply guard correctly but uses mock insertion timing, not real concurrent backfill.
+
+7. ✅ **plugin.yaml version**: Confirmed `0.2.0` at line 2.
+
+---
+
+### **Summary**
+
+**P0: 0, P1: 2**
+
+The implementation is **functionally sound** for the single-run, non-symlinked case. The two P1 issues (path resolution and stale registry snapshot) could cause **false negatives** (missed duplicates) in edge cases involving symlinks or multi-slug apply batches targeting the same physical path. Test B7/B8 cover the happy path but miss these races.
+
+The core idempotence strategy is correct: check registry both at preview (line 132) and apply (line 304). The guard firing logic in test B8 (lines 169-173) demonstrates proper protection when the race is simulated. The P1.2 fix (re-read registry per slug) is a 1-line change that closes the multi-slug batch race.
+
+---
+
+**AUDIT-VERDICT: PASS** *(with P1 fixes recommended before production use)*
+claude-exit=0
