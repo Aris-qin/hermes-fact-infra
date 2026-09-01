@@ -217,6 +217,44 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def parse_timestamp_utc(ts: str) -> Optional[datetime]:
+    """容错解析时间戳，统一按 UTC 解释。
+
+    接受格式：
+    - ISO 8601 Z: '2026-09-01T12:34:56Z'
+    - ISO 8601 带 offset: '2026-09-01T12:34:56+00:00'
+    - SQLite naive: '2026-09-01 12:34:56' (按 UTC 解释)
+
+    非法值返回 None（安全降级）。
+    """
+    if not ts or not isinstance(ts, str):
+        return None
+    ts = ts.strip()
+
+    # ISO 8601 with Z
+    if ts.endswith('Z'):
+        try:
+            return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
+    # ISO 8601 with offset
+    if 'T' in ts and ('+' in ts or ts.count('-') > 2):
+        try:
+            return datetime.fromisoformat(ts).astimezone(timezone.utc)
+        except (ValueError, AttributeError):
+            return None
+
+    # SQLite naive format (interpret as UTC)
+    if ' ' in ts and 'T' not in ts:
+        try:
+            return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Connection helpers
 # ---------------------------------------------------------------------------
@@ -248,6 +286,15 @@ def _exec(db_path: str, sql: str, params: tuple = ()) -> None:
     conn = _get_conn(db_path)
     conn.execute(sql, params)
     conn.commit()
+
+
+def _exec_change(db_path: str, sql: str, params: tuple = ()) -> int:
+    """执行修改语句并返回受影响的行数。用于 UPDATE/DELETE 的命中检查。"""
+    conn = _get_conn(db_path)
+    cur = conn.execute(sql, params)
+    rowcount = cur.rowcount
+    conn.commit()
+    return rowcount
 
 
 def _rows(db_path: str, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:

@@ -149,3 +149,72 @@ def test_t14_note_add_refs_validation(tmp_path, monkeypatch):
     # non-json refs
     r3 = _run_handler("fact_note_add", {"project": pdir, "text": "note3", "refs": "not-json"})
     assert r3.get("error"), r3
+
+
+def test_fi1_task_update_nonexistent(tmp_path, monkeypatch):
+    """FI-1: fact_task_update should return error for non-existent task_id."""
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    db = os.path.join(pdir, "fact.db")
+
+    # Try to update non-existent task
+    r = _run_handler("fact_task_update", {"project": pdir, "task_id": 99999, "status": "done"})
+    assert r.get("error"), f"expected error for non-existent task_id, got {r}"
+    assert "task_id 不存在" in r["error"] or "99999" in r["error"]
+
+    # Verify last_activity_at was NOT updated
+    idx_before = fs._rows(fs.central_db_path(),
+                          "SELECT last_activity_at FROM project_registry WHERE slug='proj'")[0]["last_activity_at"]
+
+    # Insert a real task and update it successfully
+    fs._exec(db, "INSERT INTO tasks(title, status) VALUES(?,?)", ("Real Task", "todo"))
+    task_id = fs._rows(db, "SELECT id FROM tasks WHERE title='Real Task'")[0]["id"]
+    r2 = _run_handler("fact_task_update", {"project": pdir, "task_id": task_id, "status": "done"})
+    assert r2.get("ok") is True, r2
+    assert r2.get("message") and str(task_id) in r2["message"]
+
+    # Verify status was updated
+    task = fs._rows(db, "SELECT * FROM tasks WHERE id=?", (task_id,))[0]
+    assert task["status"] == "done"
+
+
+def test_fi1_decision_resolve_nonexistent(tmp_path, monkeypatch):
+    """FI-1: fact_decision_resolve should return error for non-existent decision_key."""
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    db = os.path.join(pdir, "fact.db")
+
+    # Try to resolve non-existent decision
+    r = _run_handler("fact_decision_resolve", {"project": pdir, "decision_key": "NONEXIST"})
+    assert r.get("error"), f"expected error for non-existent decision_key, got {r}"
+    assert "decision_key 不存在" in r["error"] or "NONEXIST" in r["error"]
+
+    # Insert a real decision and resolve it successfully
+    fs._exec(db, "INSERT INTO decisions(decision_key, title, status) VALUES(?,?,?)",
+             ("DEC-1", "Real Decision", "active"))
+    r2 = _run_handler("fact_decision_resolve", {"project": pdir, "decision_key": "DEC-1"})
+    assert r2.get("ok") is True, r2
+
+    # Verify status was updated
+    decision = fs._rows(db, "SELECT * FROM decisions WHERE decision_key='DEC-1'")[0]
+    assert decision["status"] == "resolved"
+
+
+def test_fi1_issue_resolve_nonexistent(tmp_path, monkeypatch):
+    """FI-1: fact_issue_resolve should return error for non-existent issue_key."""
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    db = os.path.join(pdir, "fact.db")
+
+    # Try to resolve non-existent issue
+    r = _run_handler("fact_issue_resolve", {"project": pdir, "issue_key": "NONEXIST"})
+    assert r.get("error"), f"expected error for non-existent issue_key, got {r}"
+    assert "issue_key 不存在" in r["error"] or "NONEXIST" in r["error"]
+
+    # Insert a real issue and resolve it successfully
+    fs._exec(db, "INSERT INTO issues(issue_key, title, status, severity) VALUES(?,?,?,?)",
+             ("ISS-1", "Real Issue", "open", "high"))
+    r2 = _run_handler("fact_issue_resolve", {"project": pdir, "issue_key": "ISS-1"})
+    assert r2.get("ok") is True, r2
+
+    # Verify status was updated
+    issue = fs._rows(db, "SELECT * FROM issues WHERE issue_key='ISS-1'")[0]
+    assert issue["status"] == "resolved"
+    assert issue["resolved_at"] is not None

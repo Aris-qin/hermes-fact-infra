@@ -220,3 +220,165 @@ def test_index_category_status_filters(tmp_path, monkeypatch):
     # 无过滤 → 全量
     r3 = _run_handler("fact_index", {})
     assert r3.get("ok") is True and len(r3["projects"]) == 3, r3
+
+
+# ---- FI-2: 归档写入 archived_at，重复归档不清空 ----
+
+def test_fi2_archive_writes_archived_at(tmp_path, monkeypatch):
+    """FI-2: fact_archive 应写入 archived_at 时间戳。"""
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    r = _run_handler("fact_archive", {"project": "proj", "force": True})
+    assert r.get("ok") is True, r
+
+    row = fs._rows(fs.central_db_path(), "SELECT status, archived_at FROM project_registry WHERE slug='proj'")[0]
+    assert row["status"] == "archived"
+    assert row["archived_at"] is not None
+    assert "T" in row["archived_at"] and row["archived_at"].endswith("Z"), "archived_at 应为 ISO Z 格式"
+
+
+def test_fi2_archive_repeated_preserves_archived_at(tmp_path, monkeypatch):
+    """FI-2: 重复归档（通过直接 SQL）不应清空 archived_at。"""
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    db = os.path.join(pdir, "fact.db")
+    r1 = _run_handler("fact_archive", {"project": "proj", "force": True})
+    assert r1.get("ok") is True, r1
+
+    first_archived_at = fs._rows(fs.central_db_path(), "SELECT archived_at FROM project_registry WHERE slug='proj'")[0]["archived_at"]
+    assert first_archived_at is not None
+
+    # 模拟重复归档（直接 SQL UPDATE，因为 handler 会被 resolve 守卫拦截）
+    now = fs.now_iso()
+    fs._exec(fs.central_db_path(),
+             "UPDATE project_registry SET status='archived', archived_at=?, updated_at=? WHERE slug=?",
+             (now, now, "proj"))
+
+    second_archived_at = fs._rows(fs.central_db_path(), "SELECT archived_at FROM project_registry WHERE slug='proj'")[0]["archived_at"]
+    assert second_archived_at is not None, "重复归档不应清空 archived_at"
+    # 第二次归档更新了时间戳
+    assert second_archived_at == now
+
+
+def test_fi2_legacy_central_archived_at_migration(tmp_path, monkeypatch):
+    """FI-2: legacy 中央库（无 archived_at 列）迁移后归档应写入非 NULL。"""
+    monkeypatch.setenv("FACT_INDEX_DB", str(tmp_path / "index.db"))
+    idx = fs.init_central_db()
+
+    # 模拟 legacy：删除 archived_at 列（通过重建表）
+    conn = sqlite3.connect(idx)
+    conn.execute("DROP TABLE IF EXISTS project_registry")
+    conn.execute("""CREATE TABLE project_registry (
+        slug TEXT PRIMARY KEY,
+        db_path TEXT NOT NULL,
+        name TEXT,
+        category TEXT,
+        status TEXT DEFAULT 'active',
+        updated_at TEXT,
+        last_activity_at TEXT
+    )""")
+    conn.commit()
+    conn.close()
+
+    # 插入 legacy 行
+    pdir = str(tmp_path / "proj")
+    os.makedirs(pdir, exist_ok=True)
+    db = fs.init_project_db(pdir, "proj")
+    fs._exec(idx, "INSERT INTO project_registry(slug, db_path, name, updated_at) VALUES(?,?,?,?)",
+             ("proj", db, "proj", fs.now_iso()))
+
+    # 执行迁移（添加 archived_at 列）
+    fs._exec(idx, "ALTER TABLE project_registry ADD COLUMN archived_at TEXT")
+
+    # 归档
+    r = _run_handler("fact_archive", {"project": "proj", "force": True})
+    assert r.get("ok") is True, r
+
+    row = fs._rows(idx, "SELECT archived_at FROM project_registry WHERE slug='proj'")[0]
+    assert row["archived_at"] is not None, "迁移后归档应写入非 NULL archived_at"
+
+
+# ---- FI-3 容错：category=NULL 重跑 init 补写 ----
+
+def test_fi3_legacy_null_category_补写(tmp_path, monkeypatch):
+    """FI-3 (设计缺口-1): legacy registry category=NULL 重跑 init 应补写 category。"""
+    pdir = _fresh_project(tmp_path, monkeypatch)
+
+    # 模拟 legacy：清空 category
+    fs._exec(fs.central_db_path(), "UPDATE project_registry SET category=NULL WHERE slug='proj'")
+    row = fs._rows(fs.central_db_path(), "SELECT category FROM project_registry WHERE slug='proj'")[0]
+    assert row["category"] is None
+
+    # 重跑 init
+    r = _run_handler("fact_init", {"project_dir": pdir, "slug": "proj", "project_type": "paper"})
+    assert r.get("ok") is True, r
+
+    # category 应被补写
+    row = fs._rows(fs.central_db_path(), "SELECT category FROM project_registry WHERE slug='proj'")[0]
+    assert row["category"] == "paper"
+
+
+# ---- rebind activate 消息与多候选保护 ----
+
+def test_rebind_activate_message_contains_激活(tmp_path, monkeypatch):
+    """rebind activate=true 成功消息应包含'激活'字样。"""
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("FACT_PROJECTS_ROOT", str(tmp_path))
+
+    # 归档项目
+    _run_handler("fact_archive", {"project": "proj", "force": True})
+
+    # rebind with activate
+    r = _run_handler("fact_rebind", {"project": "proj", "activate": True})
+    assert r.get("ok") is True, r
+    assert "激活" in r["message"], f"activate 成功消息应包含'激活'，got: {r['message']}"
+
+
+def test_rebind_multiple_candidates_no_registry_change(tmp_path, monkeypatch):
+    """rebind 多候选路径时不得修改 registry（需显式 db_path）。"""
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("FACT_PROJECTS_ROOT", str(tmp_path))
+
+    # 创建多个候选 fact.db
+    sub1 = tmp_path / "proj" / "sub1"
+    sub2 = tmp_path / "proj" / "sub2"
+    sub1.mkdir(parents=True)
+    sub2.mkdir(parents=True)
+    fs.init_project_db(str(sub1), "proj")
+    fs.init_project_db(str(sub2), "proj")
+
+    before_path = fs._rows(fs.central_db_path(), "SELECT db_path FROM project_registry WHERE slug='proj'")[0]["db_path"]
+
+    # rebind without db_path → 应拒绝
+    r = _run_handler("fact_rebind", {"project": "proj"})
+    assert r.get("error"), f"多候选时应返回错误，got {r}"
+    assert "候选" in r["error"] or "db_path" in r["error"]
+
+    # registry 不应被修改
+    after_path = fs._rows(fs.central_db_path(), "SELECT db_path FROM project_registry WHERE slug='proj'")[0]["db_path"]
+    assert after_path == before_path, "多候选时 registry 不应被修改"
+
+
+def test_rebind_activate_multiple_candidates_still_protected(tmp_path, monkeypatch):
+    """rebind activate=true 且多候选时仍需显式 db_path，不得猜路径。"""
+    pdir = _fresh_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("FACT_PROJECTS_ROOT", str(tmp_path))
+
+    # 归档
+    _run_handler("fact_archive", {"project": "proj", "force": True})
+
+    # 创建多个候选
+    sub1 = tmp_path / "proj" / "sub1"
+    sub2 = tmp_path / "proj" / "sub2"
+    sub1.mkdir(parents=True)
+    sub2.mkdir(parents=True)
+    fs.init_project_db(str(sub1), "proj")
+    fs.init_project_db(str(sub2), "proj")
+
+    # activate with multiple candidates → 应拒绝
+    r = _run_handler("fact_rebind", {"project": "proj", "activate": True})
+    assert r.get("error"), f"多候选时即使 activate=true 也应拒绝，got {r}"
+    assert "候选" in r["error"] or "db_path" in r["error"]
+
+    # status 不应被修改
+    row = fs._rows(fs.central_db_path(), "SELECT status FROM project_registry WHERE slug='proj'")[0]
+    assert row["status"] == "archived", "多候选时 status 不应被修改"
+

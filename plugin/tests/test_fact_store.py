@@ -23,6 +23,8 @@ from fact_store import (
     query_journals,
     _rows,
     _exec,
+    _exec_change,
+    parse_timestamp_utc,
     now_iso,
 )
 
@@ -247,6 +249,69 @@ class TestFactStore(unittest.TestCase):
         conn.close()
 
         self.assertIn("updated_at", columns)
+
+    def test_exec_change_rowcount(self):
+        """FI-1: Test _exec_change returns rowcount correctly."""
+        db_path = init_project_db(str(self.project_dir), "rowcount-test")
+
+        # Insert a task
+        _exec(db_path, "INSERT INTO tasks(title, status) VALUES(?,?)", ("Task 1", "todo"))
+
+        # Update existing task - should return rowcount=1
+        rowcount = _exec_change(db_path, "UPDATE tasks SET status=? WHERE title=?", ("done", "Task 1"))
+        self.assertEqual(rowcount, 1)
+
+        # Update non-existent task - should return rowcount=0
+        rowcount = _exec_change(db_path, "UPDATE tasks SET status=? WHERE title=?", ("done", "Non-existent"))
+        self.assertEqual(rowcount, 0)
+
+    def test_parse_timestamp_utc_formats(self):
+        """FI-3: Test parse_timestamp_utc handles mixed formats."""
+        from datetime import datetime, timezone
+
+        # ISO 8601 with Z
+        dt1 = parse_timestamp_utc("2026-09-01T12:34:56Z")
+        self.assertIsNotNone(dt1)
+        self.assertEqual(dt1.tzinfo, timezone.utc)
+        self.assertEqual(dt1.year, 2026)
+        self.assertEqual(dt1.month, 9)
+
+        # ISO 8601 with offset
+        dt2 = parse_timestamp_utc("2026-09-01T12:34:56+00:00")
+        self.assertIsNotNone(dt2)
+        self.assertEqual(dt2.tzinfo, timezone.utc)
+
+        # SQLite naive format (interpreted as UTC)
+        dt3 = parse_timestamp_utc("2026-09-01 12:34:56")
+        self.assertIsNotNone(dt3)
+        self.assertEqual(dt3.tzinfo, timezone.utc)
+        self.assertEqual(dt3.year, 2026)
+
+        # Invalid format should return None
+        dt4 = parse_timestamp_utc("invalid timestamp")
+        self.assertIsNone(dt4)
+
+        # Empty/None should return None
+        self.assertIsNone(parse_timestamp_utc(""))
+        self.assertIsNone(parse_timestamp_utc(None))
+
+    def test_parse_timestamp_utc_sorting(self):
+        """FI-3: Test timestamps can be correctly sorted after parsing."""
+        timestamps = [
+            "2026-09-01 10:00:00",  # SQLite naive
+            "2026-09-01T12:00:00Z",  # ISO Z
+            "2026-09-01T08:00:00+00:00",  # ISO with offset
+        ]
+
+        parsed = [parse_timestamp_utc(ts) for ts in timestamps]
+        self.assertTrue(all(dt is not None for dt in parsed))
+
+        # Should be sortable
+        sorted_dts = sorted(parsed)
+        self.assertEqual(sorted_dts[0].hour, 8)
+        self.assertEqual(sorted_dts[1].hour, 10)
+        self.assertEqual(sorted_dts[2].hour, 12)
+
 
 
 if __name__ == "__main__":

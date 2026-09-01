@@ -169,7 +169,10 @@ def _h_fact_status(args: Dict[str, Any], **kw: Any) -> str:
         stale = False
         if idx_rows and idx_rows[0].get("last_activity_at"):
             try:
-                age = (fs.datetime.now(fs.timezone.utc) - fs.datetime.fromisoformat(idx_rows[0]["last_activity_at"].replace("Z", "+00:00"))).total_seconds() / 86400
+                ts = fs.parse_timestamp_utc(idx_rows[0]["last_activity_at"])
+                if not ts:
+                    raise ValueError("timestamp parse failed")
+                age = (fs.datetime.now(fs.timezone.utc) - ts).total_seconds() / 86400
                 newest = os.path.getmtime(db_path)
                 root = os.path.dirname(db_path)
                 for dp, dns, fns in os.walk(root):
@@ -232,7 +235,11 @@ def _h_fact_index(args: Dict[str, Any], **kw: Any) -> str:
             if not row["path_ok"]:
                 row["提示"] = "路径失联，请用 fact_rebind 修复"
             try:
-                age = (fs.datetime.now(fs.timezone.utc) - fs.datetime.fromisoformat((row.get("last_activity_at") or "").replace("Z", "+00:00"))).total_seconds()/86400 if row.get("last_activity_at") else (fs.datetime.now(fs.timezone.utc).timestamp()-os.path.getmtime(row["db_path"]))/86400
+                ts = fs.parse_timestamp_utc(row.get("last_activity_at") or "")
+                if ts:
+                    age = (fs.datetime.now(fs.timezone.utc) - ts).total_seconds() / 86400
+                else:
+                    age = (fs.datetime.now(fs.timezone.utc).timestamp() - os.path.getmtime(row["db_path"])) / 86400
                 if age > 14: row["stale"] = True
             except Exception: pass
         journals = fs._rows(idx, "SELECT id, name, abbrev, if_value, jcr_quartile FROM journals ORDER BY name")
@@ -278,14 +285,19 @@ def _h_fact_rebind(args: Dict[str, Any], **kw: Any) -> str:
         after = valid[0]
         # claude audit P1-1: 两段 UPDATE 合并为单条，避免 activate 分支半激活
         # （status 已改但 db_path 未更新）的原子性风险；单条也避免 updated_at 被覆盖
+        activated = False
         if row.get("status") == "archived" and args.get("activate"):
             fs._exec(idx, "UPDATE project_registry SET status='active', archived_at=NULL, db_path=?, updated_at=? WHERE slug=?", (after, fs.now_iso(), project.strip()))
+            activated = True
         else:
             fs._exec(idx, "UPDATE project_registry SET db_path=?, updated_at=? WHERE slug=?",
                      (after, fs.now_iso(), project.strip()))
     except Exception as exc:
         return _err(f"fact_rebind 失败: {exc}")
-    return _ok(message="registry 路径已修复", project=project.strip(), before=before, after=after)
+    msg = "registry 路径已修复"
+    if activated:
+        msg += "，项目已重新激活"
+    return _ok(message=msg, project=project.strip(), before=before, after=after)
 
 
 def _h_fact_archive(args: Dict[str, Any], **kw: Any) -> str:
@@ -560,7 +572,9 @@ def _h_fact_task_update(args: Dict[str, Any], **kw: Any) -> str:
     params.append(fs.now_iso())
     params.append(task_id)
     try:
-        fs._exec(db_path, f"UPDATE tasks SET {', '.join(sets)} WHERE id=?", tuple(params))
+        rowcount = fs._exec_change(db_path, f"UPDATE tasks SET {', '.join(sets)} WHERE id=?", tuple(params))
+        if rowcount == 0:
+            return _err(f"task_id 不存在: {task_id}")
         fs.touch_activity(db_path)
     except Exception as exc:
         return _err(f"更新失败: {exc}")
@@ -600,11 +614,13 @@ def _h_fact_decision_resolve(args: Dict[str, Any], **kw: Any) -> str:
         return _err(err2)
     status = (args.get("status") or "resolved").strip()
     try:
-        fs._exec(
+        rowcount = fs._exec_change(
             db_path,
             "UPDATE decisions SET status=?, updated_at=? WHERE decision_key=?",
             (status, fs.now_iso(), decision_key),
         )
+        if rowcount == 0:
+            return _err(f"decision_key 不存在: {decision_key}")
         fs.touch_activity(db_path)
     except Exception as exc:
         return _err(f"更新失败: {exc}")
@@ -645,11 +661,13 @@ def _h_fact_issue_resolve(args: Dict[str, Any], **kw: Any) -> str:
     if err2:
         return _err(err2)
     try:
-        fs._exec(
+        rowcount = fs._exec_change(
             db_path,
             "UPDATE issues SET status='resolved', resolved_at=?, updated_at=? WHERE issue_key=?",
             (fs.now_iso(), fs.now_iso(), issue_key),
         )
+        if rowcount == 0:
+            return _err(f"issue_key 不存在: {issue_key}")
         fs.touch_activity(db_path)
     except Exception as exc:
         return _err(f"更新失败: {exc}")
