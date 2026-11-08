@@ -1,96 +1,77 @@
-# hermes-fact-infra
+# hermes-fact-infra v2.0.0
 
-科研项目管理的事实真相源（Fact Layer）插件，for [Hermes Agent](https://github.com/NousResearch/hermes-agent)。
+面向 Hermes Agent 的项目与轻量工作事实层。发布版本是 **2.0.0**，SQLite 数据模型版本是 **schema v3**；二者不是同一个版本号。此版由隔离验证的 v0.4.0 候选整理发布。
 
-每个科研项目一个 SQLite 事实库，记录 **tasks / decisions / issues / experiments** 的业务事实；外加一个跨项目共享的 **journals 期刊画像库**。设计灵感来自 OpenClaw 的 fact.db，但重新设计以适配 Hermes 的 profile/plugin 架构。
+## 这版解决什么
 
-> **与 kanban 的关系（不同层级，不冲突）**：kanban 是任务追踪层（队列、执行、重试、跨 profile 派发）；fact-infra 是事实真相源层（决策为什么这么定、实验什么条件什么结果、问题怎么解决）。跑没跑完归 kanban，记录是什么归 fact。
+不再平铺十九个工具。围绕「目的 → goal → task → 执行记录 → 成果 → 用户确认完成」提供五个业务入口，恢复上下文时直接读取当前状态。
 
-## 特性
+完整项目支持 goal/task 层级、排序、并行、显式依赖、修订与重开。轻量工作可以只记录目的、进展和成果，不强制建完整 goal/task。不规定固定阶段模板，也不提供 session 切换工具。
 
-- **14 个 `fact_*` 工具**：agent 会话内直接调用，无需命令行
-- **项目级隔离**：每个项目一个 `fact.db`，prompt injection / 误读天然隔离（读别的项目必须显式传路径）
-- **中央索引**：journals（期刊画像，跨项目共享）+ project_registry（项目注册/状态快照），放全局 Hermes home
-- **唯一真源**：不做 markdown 双写，fact.db 说了算
-- **schema 演进**：`schema_version` + 打开时自动 migrate（含存量库补列、去重建索引）
-- **健壮性**：WAL 并发写、表名白名单防注入、路径解析多级回退
+## 五个工具
 
-## 架构
+| 工具 | action | 用途 |
+| --- | --- | --- |
+| `fact_create` | `create` | 建档：`project` 或 `light` |
+| `fact_read` | `overview/current/detail/history` | 中央导览、当前状态、明细与历史 |
+| `fact_plan` | `propose/apply/reject` | 提议并确认 goal/task、排序、依赖、修订与接管 |
+| `fact_record` | `append/update/start/block` | 进展、issue、decision、experiment、result、note、文件引用 |
+| `fact_finish` | `prepare/confirm/continue` | 收尾讨论、确认完成，以及整项工作的归档/恢复 |
 
-```
-┌─ 中央（全局 ~/.hermes/fact-index.db）──────────────┐
-│  journals（期刊画像，跨项目共享）                   │
-│  project_registry（slug→db_path→状态快照）          │
-└──────────────────────────────────────────────────┘
-        ▲ 只读聚合（坏了不影响业务数据）
-        │
-┌─ 每个科研项目（如 /workspace/projects/<slug>/）─────┐
-│  fact.db  ← 项目唯一事实真源                        │
-│    ├─ meta        （schema_version, slug）          │
-│    ├─ tasks       （任务进度事实）                  │
-│    ├─ decisions   （决策+理由）                     │
-│    ├─ issues      （问题+假设+绕行方案）            │
-│    └─ experiments （input→expected→actual→verdict）│
-└──────────────────────────────────────────────────┘
-```
+所有写操作带 `request_id`。同请求同参数可重试，不同参数复用请求号报冲突。参数契约和边界见 [action contracts](docs/action-contracts-v3.md)。旧 handler 源码为兼容测试保留，不再注册十九个工具。
 
-## 安装
+## 存储与职责
 
-```bash
-# 1. 把插件放到全局（所有 profile 共享）
-mkdir -p ~/.hermes/plugins/fact-infra
-cp -r plugin/* ~/.hermes/plugins/fact-infra/
+每项工作一个 `fact.db`，是业务事实唯一真源。`FACT_WORKSPACE_ROOT` 默认为 `/workspace`，新建完整项目在 `projects/<slug>/`，轻量工作在 `work/<slug>/`。`root_path` 可显式覆盖。中央 `fact-index.db` 和派生 `catalog.json` 只做导览，不负责跨项目调度。
 
-# 2. 当前 profile 使用（Hermes 插件发现是 profile 化的）
-mkdir -p ~/.hermes/profiles/<your-profile>/plugins
-ln -sfn ~/.hermes/plugins/fact-infra ~/.hermes/profiles/<your-profile>/plugins/fact-infra
+当前状态从事实库读取生成；历史随事实在同一 SQLite 事务中追加，不覆盖旧历史。Git 负责源码和可选导出归档，不是业务历史的唯一查询入口。
 
-# 3. 启用
-hermes plugins enable fact-infra
+期刊画像和经过研判的项目参考档案属于 corpus。fact 只保存用途、关联和交接引用；没有实现自动上传或 corpus 接收确认。文件角色为 `temp/artifact/reference`，与交接状态分开。文件引用不会自动移动或删除文件，temp 的整理和清理须由调用方/用户处理。
+
+## 确认与完成
+
+goal/task 可批量提议，展示差异并由用户确认后 `apply`；新增和实质修订同样走提案。排序只是默认次序，只有显式依赖才阻断执行。
+
+收尾先 `prepare`，询问是否结束、是否补实验方法/结果/笔记，再 `confirm`；不强制填写验收判据，不自动开始下一目标。提案与相关数据版本绑定，数据变化会使旧提案失效。
+
+**安全边界：**`confirmation.summary` 由调用方提供，不是可信用户签名。session ID 仅作审计记录，处理器不强制相同 session 才能审批。编排端必须针对准确提案取得用户确认；不要把本插件当权限隔离或人类审批认证系统。
+
+## 安装与升级
+
+这是源码发布，不代表已在任何生产环境部署。请在对应 Hermes profile 中安装并启用 `plugin/` 下的插件，先在独立测试环境确认插件发现和工具注册。插件依赖 Hermes 提供的 `register_tool`、`register_skill` 接口；运行时数据层仅使用 Python 标准库。离线工具从仓库根目录运行。
+
+**从旧版升级不是直接覆盖数据库。**旧 schema 不会自动原地升级到 v3。先备份并使用只读副本演练，在独立候选目录执行：
+
+```sh
+python3 scripts/fact_maintenance.py migrate --source /path/to/legacy-copy/fact.db --candidate /path/to/new-candidate
+python3 scripts/fact_maintenance.py verify --work /path/to/new-candidate/fact.db
 ```
 
-## 工具
+检查迁移清单及未解析引用，通过 `fact_plan` 的独立 `adopt` 提案并经用户确认接管后，再另行安排可回退部署。不要用历史 v2 原地迁移脚本操作 v3 库。详见 [迁移映射](docs/migration-mapping-v3.md)。
 
-| 工具 | 作用 | 关键参数 |
-|------|------|----------|
-| `fact_init` | 初始化项目 fact.db + 注册中央索引 | project_dir, slug |
-| `fact_status` | 项目事实总览（计数 + 最近动态） | project |
-| `fact_query` | 通用查询（tasks/decisions/issues/experiments/meta） | project, table |
-| `fact_index` | 中央索引总览（所有项目 + journals） | — |
-| `fact_archive` | 项目标记 archived | project |
-| `fact_task_add` / `fact_task_update` | 任务进度事实 | project, title / task_id, status |
-| `fact_decision_add` / `fact_decision_resolve` | 决策 + 理由（科研关键） | project, title, rationale |
-| `fact_issue_open` / `fact_issue_resolve` | 问题（审稿意见等） | project, title, severity |
-| `fact_exp_log` | 实验记录（input→expected→actual→verdict） | project, name, verdict |
-| `fact_journal_query` / `fact_journal_upsert` | 期刊画像（中央共享） | name / 过滤 |
+## 测试
 
-`project` 参数接受 **slug（中央注册的）或项目目录路径**；写操作后自动更新中央索引的活动时间。
+开发依赖见 `requirements-dev.txt`，测试不需要模型密钥。测试需显式隔离 home、索引、工作根和临时路径：
 
-## 使用示例
-
-```text
-用户: 把审稿人 R2-1 的意见记一下
-Agent: fact_issue_open(project="lipo-degradation", issue_key="R2-1",
-       title="相对单组分体系的优势证据不足", severity="high",
-       hypothesis="dual-network 的理化性能优于任一单网络")
-       → 已记录
-
-用户: 查一下我们现在所有项目的状态
-Agent: fact_index()
+```sh
+sandbox=$(mktemp -d)
+export TMPDIR="$sandbox" HERMES_HOME="$sandbox/home"
+export FACT_INDEX_DB="$sandbox/index.db"
+export FACT_WORKSPACE_ROOT="$sandbox/workspace" FACT_PROJECTS_ROOT="$sandbox/projects"
+python3 -m pytest -q --basetemp="$sandbox/tests"
+python3 -m compileall -q plugin scripts
 ```
 
-## 开发
+旧手工 E2E 模块在 pytest 收集阶段受保护跳过，不可直接作为新版自动化入口。`scripts/completion_harness.py` 为可选 SDK/模型集成夹具：SDK 验证需要安装 Hermes；模型验证需要另行配置凭据并产生 API 费用，确认消息为模拟，不代表真人审批。
 
-```bash
-cd plugin && python3 -m unittest discover tests -v   # 14 个测试
-```
+本次发布的实际复测与限制见 [v2.0.0 验证报告](docs/release-v2.0.0-verification.md)，更新内容见 [CHANGELOG](CHANGELOG.md)。
 
-测试隔离真实数据：`FACT_INDEX_DB` 环境变量可覆盖中央库路径。
+## 已知边界
 
-## 设计
+生产迁移、真实 WebUI/网关端到端和真实 corpus 集成未完成。建库已验证进程崩溃原子发布，不承诺超出底层文件系统的断电持久性；崩溃遗留 staging 不会自动全盘清理。未知旧引用需人工复核。此前测试隔离事故见 [披露](docs/isolation-disclosure.md)，不宣称开发过程全程零越界。
 
-架构与数据模型要点见本文档；完整决策记录与实现状态由项目维护者自行维护。
+`docs/legacy/` 和日期化旧文档是历史资料，不是 v2 当前操作指南。
 
 ## License
 
-MIT License — 见 [LICENSE](./LICENSE)。
+MIT，见 [LICENSE](LICENSE)。

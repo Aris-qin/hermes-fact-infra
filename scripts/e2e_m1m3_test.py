@@ -5,9 +5,20 @@
 """
 import sys, os, json, shutil, subprocess, sqlite3
 
-DST = "/home/hermeswebui/.hermes/plugins/fact-infra"
+# Historical manual script: never execute its top-level writes on pytest import.
+if __name__ != '__main__':
+    import pytest
+    pytest.skip('Manual legacy E2E requires explicit isolated execution', allow_module_level=True)
+
+from pathlib import Path
+_root = Path(os.environ.get('FACT_E2E_ISOLATED_ROOT', '')).resolve()
+if not str(_root).startswith('/opt/data/'):
+    raise SystemExit('Set FACT_E2E_ISOLATED_ROOT below /opt/data; production execution is disabled')
+DST = str(Path(__file__).resolve().parents[1] / 'plugin')
 SLUG = "fact-e2e-sandbox"
-PDIR = f"/workspace/projects/{SLUG}"
+PDIR = str(_root / SLUG)
+os.environ['FACT_PROJECTS_ROOT'] = str(_root)
+os.environ['FACT_INDEX_DB'] = str(_root / 'fact-index.db')
 
 results = []
 def check(name, cond, detail=""):
@@ -26,14 +37,14 @@ def call(tool, **args):
     return json.loads(H[tool](args))
 
 def registry_row(slug=SLUG):
-    conn = sqlite3.connect("/home/hermeswebui/.hermes/fact-index.db")
+    conn = sqlite3.connect(os.environ['FACT_INDEX_DB'])
     conn.row_factory = sqlite3.Row
     r = conn.execute("SELECT * FROM project_registry WHERE slug=?", (slug,)).fetchone()
     conn.close()
     return dict(r) if r else None
 
 def cleanup_registry():
-    conn = sqlite3.connect("/home/hermeswebui/.hermes/fact-index.db")
+    conn = sqlite3.connect(os.environ['FACT_INDEX_DB'])
     conn.execute("DELETE FROM project_registry WHERE slug=?", (SLUG,))
     conn.commit(); conn.close()
 

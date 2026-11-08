@@ -3,3 +3,13 @@
 *.db-shm
 __pycache__/
 *.pyc
+.pytest_cache/
+.venv/
+*.bak
+.env
+.env.*
+.development/
+development/
+verification/
+logs/
+work/

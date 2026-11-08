@@ -25,6 +25,7 @@ import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import fact_store as fs
+from . import v3
 
 logger = logging.getLogger(__name__)
 
@@ -927,10 +928,10 @@ _TOOL_HANDLERS: Dict[str, Callable[[Dict[str, Any]], str]] = {
 
 
 def register(ctx) -> None:
-    """Called once by the Hermes plugin loader when the plugin is enabled."""
-    for schema in _schemas():
+    """Register only the five approved v3 model tools."""
+    for schema in v3.schemas():
         name = schema["name"]
-        handler = _TOOL_HANDLERS.get(name)
+        handler = v3.HANDLERS.get(name)
         if handler is None:
             logger.warning("fact-infra: missing handler for %s", name)
             continue
@@ -941,4 +942,10 @@ def register(ctx) -> None:
             handler=handler,
             description=schema.get("description", ""),
         )
-    logger.info("fact-infra: registered %d tools", len(_schemas()))
+    from pathlib import Path
+    ctx.register_skill(
+        name="fact-workflow",
+        path=Path(__file__).parent / "skills" / "fact-workflow" / "SKILL.md",
+        description="Use the five fact tools with proposal confirmation and factual records.",
+    )
+    logger.info("fact-infra: registered %d tools", len(v3.schemas()))
