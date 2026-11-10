@@ -250,6 +250,8 @@ def _resolve(work):
         if index.is_file():
             con = sqlite3.connect(f"file:{index}?mode=ro", uri=True)
             row = con.execute("SELECT db_path FROM work_registry WHERE slug=? OR work_id=?", (work, work)).fetchone()
+            if not row and "work_aliases" in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                row = con.execute("SELECT r.db_path FROM work_aliases a JOIN work_registry r ON r.work_id=a.work_id WHERE a.alias=?", (work,)).fetchone()
             con.close()
             if row: p = Path(row[0])
     if not p.is_file(): raise FileNotFoundError(str(p))
@@ -307,16 +309,34 @@ def _entity_diff(before, after):
 
 
 def _index_path():
-    return Path(os.environ.get("FACT_INDEX_DB", str(Path(os.environ.get("HERMES_HOME", str(Path.home()/".hermes")))/"fact-index.db")))
+    """Keep the central guide shared across standard Hermes profiles.
+
+    Explicit FACT_INDEX_DB always wins. Standalone/custom homes remain isolated;
+    only the conventional <root>/profiles/<name> layout maps to its parent root.
+    Resolve the SDK's context-local home in multiplexed gateway processes.
+    """
+    override = os.environ.get("FACT_INDEX_DB")
+    if override:
+        return Path(override)
+    try:
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home())
+    except ImportError:
+        home = Path(os.environ.get("HERMES_HOME", str(Path.home()/".hermes")))
+    if home.parent.name == "profiles":
+        home = home.parent.parent
+    return home / "fact-index.db"
 
 
 def rebuild_catalog(index=None):
     index=Path(index) if index else _index_path()
     if not index.is_file(): return None
     con=sqlite3.connect(index); con.row_factory=sqlite3.Row
-    rows=[dict(r) for r in con.execute("SELECT * FROM work_registry ORDER BY slug")]; con.close()
+    rows=[dict(r) for r in con.execute("SELECT * FROM work_registry ORDER BY slug")]
+    aliases=[dict(r) for r in con.execute("SELECT * FROM work_aliases ORDER BY alias")] if "work_aliases" in _legacy_tables(con) else []
+    con.close()
     target=index.parent/"catalog.json"; tmp=index.parent/(".catalog-"+uuid.uuid4().hex+".tmp")
-    tmp.write_text(json.dumps({"version":1,"works":rows},ensure_ascii=False,indent=2)+"\n")
+    tmp.write_text(json.dumps({"version":1,"works":rows,"aliases":aliases},ensure_ascii=False,indent=2)+"\n")
     os.replace(tmp,target)
     return str(target)
 
@@ -334,7 +354,7 @@ def _write(path):
 
 
 def create(args, **ctx):
-    path=None; folder=None; stage=None; published=False
+    path=None; folder=None; stage=None; published=False; catalog=None
     try:
         _strict(args, {"action","slug","name","purpose","kind","root_path","request_id"}, {"action","slug","purpose","kind","request_id"})
         if args["action"] != "create" or args["kind"] not in {"project","light"}: raise ValueError("invalid create action/kind")
@@ -351,6 +371,16 @@ def create(args, **ctx):
                 return dumps(prior)
             raise FileExistsError(str(path))
         t = now(); wid = str(uuid.uuid4())
+        index=_index_path(); index.parent.mkdir(parents=True,exist_ok=True)
+        catalog=sqlite3.connect(index); catalog.execute("BEGIN IMMEDIATE"); _catalog_schema(catalog)
+        if path.is_file():
+            con=_connect(path); prior=_receipt(con,args["request_id"],payload); con.close()
+            if prior:
+                catalog.rollback(); catalog.close(); catalog=None
+                _update_catalog(path)
+                return dumps(prior)
+            raise FileExistsError(str(path))
+        _check_namespace(catalog,wid,slug,path)
         folder.parent.mkdir(parents=True, exist_ok=True)
         stage = folder.parent / (".fact-create-" + slug + "-" + uuid.uuid4().hex)
         stage.mkdir()
@@ -375,6 +405,7 @@ def create(args, **ctx):
             pfd=os.open(folder.parent,os.O_RDONLY); os.fsync(pfd); os.close(pfd)
         except OSError:
             if path.is_file():
+                catalog.rollback(); catalog.close(); catalog=None
                 con=_connect(path); prior=_receipt(con,args["request_id"],payload); con.close()
                 if prior:
                     _update_catalog(path)
@@ -382,6 +413,7 @@ def create(args, **ctx):
                     return dumps(prior)
             raise
         if os.environ.get("FACT_FAULT_POINT")=="create_after_publish": os._exit(91)
+        _catalog_upsert(catalog,path); catalog.commit(); catalog.close(); catalog=None
         _update_catalog(path)
         # Catalog refresh is derived, best-effort work. Never mutate the published receipt:
         # the first response and every concurrent/lost-response replay must be byte-equivalent.
@@ -393,27 +425,51 @@ def create(args, **ctx):
         if stage and stage.exists() and not published:
             shutil.rmtree(stage,ignore_errors=True)
         return dumps(err("VALIDATION_ERROR",str(e)))
+    finally:
+        if catalog is not None: catalog.rollback(); catalog.close()
+
+
+def _catalog_schema(con):
+    con.execute("CREATE TABLE IF NOT EXISTS work_registry(work_id TEXT PRIMARY KEY,slug TEXT,name TEXT,kind TEXT,root_path TEXT,db_path TEXT,purpose_excerpt TEXT,status TEXT,last_activity_at TEXT,observed_revision INTEGER,indexed_at TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS work_aliases(alias TEXT PRIMARY KEY,work_id TEXT NOT NULL REFERENCES work_registry(work_id))")
+
+
+def _check_namespace(con, work_id, slug, path, aliases=()):
+    claims={work_id,slug,*aliases}
+    for existing_id,existing_slug,existing_path in con.execute("SELECT work_id,slug,db_path FROM work_registry"):
+        if existing_id==work_id and str(Path(existing_path).resolve())!=str(Path(path).resolve()):
+            raise RuntimeError("IDENTITY_CONFLICT")
+        if claims.intersection({existing_id,existing_slug}) and existing_id!=work_id:
+            raise RuntimeError("ALIAS_CONFLICT")
+    for alias,existing_id in con.execute("SELECT alias,work_id FROM work_aliases"):
+        if alias in claims and existing_id!=work_id: raise RuntimeError("ALIAS_CONFLICT")
+
+
+def _catalog_upsert(con, path):
+    with sqlite3.connect(path) as src: row=src.execute("SELECT * FROM work").fetchone()
+    _check_namespace(con,row[0],row[1],path)
+    previous=con.execute("SELECT slug FROM work_registry WHERE work_id=?",(row[0],)).fetchone()
+    if previous and previous[0]!=row[1]: con.execute("INSERT OR IGNORE INTO work_aliases VALUES(?,?)",(previous[0],row[0]))
+    con.execute("INSERT INTO work_registry VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(work_id) DO UPDATE SET slug=excluded.slug,name=excluded.name,kind=excluded.kind,root_path=excluded.root_path,db_path=excluded.db_path,purpose_excerpt=excluded.purpose_excerpt,status=excluded.status,last_activity_at=excluded.last_activity_at,observed_revision=excluded.observed_revision,indexed_at=excluded.indexed_at",(row[0],row[1],row[2],row[4],str(Path(path).parent),str(Path(path).resolve()),row[3][:200],row[5],row[9],row[6],now()))
 
 
 def _update_catalog(path):
+    con=None
     try:
         index = _index_path()
         index.parent.mkdir(parents=True,exist_ok=True)
-        con = sqlite3.connect(index); con.execute("CREATE TABLE IF NOT EXISTS work_registry(work_id TEXT PRIMARY KEY,slug TEXT,name TEXT,kind TEXT,root_path TEXT,db_path TEXT,purpose_excerpt TEXT,status TEXT,last_activity_at TEXT,observed_revision INTEGER,indexed_at TEXT)")
-        src=sqlite3.connect(path); row=src.execute("SELECT * FROM work").fetchone(); src.close()
-        conflict=con.execute("SELECT work_id,slug,db_path FROM work_registry WHERE work_id=? OR slug=?",(row[0],row[1])).fetchall()
-        for existing in conflict:
-            if existing[2] != str(Path(path).resolve()):
-                raise RuntimeError("DUPLICATE_WORK_IDENTITY")
-        con.execute("INSERT INTO work_registry VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(work_id) DO UPDATE SET slug=excluded.slug,name=excluded.name,kind=excluded.kind,root_path=excluded.root_path,db_path=excluded.db_path,purpose_excerpt=excluded.purpose_excerpt,status=excluded.status,last_activity_at=excluded.last_activity_at,observed_revision=excluded.observed_revision,indexed_at=excluded.indexed_at",(row[0],row[1],row[2],row[4],str(Path(path).parent),str(Path(path).resolve()),row[3][:200],row[5],row[9],row[6],now())); con.commit(); con.close()
+        con = sqlite3.connect(index); con.execute("BEGIN IMMEDIATE"); _catalog_schema(con)
+        _catalog_upsert(con,path); con.commit(); con.close(); con=None
         rebuild_catalog(index); return None
     except Exception as exc: return str(exc)
+    finally:
+        if con is not None: con.rollback(); con.close()
 
 
 def _validate_change(con, changes):
     if not isinstance(changes,list) or not changes or len(changes)>MAX_BATCH: raise ValueError("changes must be a non-empty bounded array")
     refs={}
-    allowed={"add":{"op","ref","kind","parent_id","parent_ref","title","description","position"},"update":{"op","item_id","title","description","position"},"remove":{"op","item_id"},"reorder":{"op","item_id","position"},"depend":{"op","item_id","item_ref","requires_id","requires_ref"},"undepend":{"op","item_id","requires_id"},"reopen":{"op","item_id"},"cancel":{"op","item_id"},"work_update":{"op","name","purpose","kind"},"adopt":{"op"}}
+    allowed={"add":{"op","ref","kind","parent_id","parent_ref","title","description","position"},"update":{"op","item_id","title","description","position","parent_id"},"remove":{"op","item_id"},"reorder":{"op","item_id","position"},"depend":{"op","item_id","item_ref","requires_id","requires_ref"},"undepend":{"op","item_id","requires_id"},"reopen":{"op","item_id"},"cancel":{"op","item_id"},"work_update":{"op","name","purpose","kind"},"adopt":{"op","acknowledge_migration_review"}}
     execution_changes=sorted(enumerate(changes), key=lambda pair: (
         0 if pair[1]["op"]=="add" and pair[1].get("kind")=="goal" else
         1 if pair[1]["op"]=="add" else 2, pair[0]))
@@ -432,6 +488,11 @@ def _validate_change(con, changes):
         ref_key = key.replace("_id", "_ref")
         return c.get(key) or ("@" + c[ref_key] if c.get(ref_key) else None)
     for c in changes:
+        if c["op"]=="update" and "parent_id" in c:
+            item=con.execute("SELECT kind,removed_at FROM items WHERE id=?",(c.get("item_id"),)).fetchone()
+            parent=con.execute("SELECT kind,removed_at FROM items WHERE id=?",(c["parent_id"],)).fetchone()
+            if not item or item[0]!="task" or item[1] is not None: raise ValueError("parent assignment requires an existing task")
+            if not parent or parent[0]!="goal" or parent[1] is not None: raise ValueError("parent target must be an existing live goal")
         if c["op"]=="add":
             if c.get("kind") not in {"goal","task"} or not c.get("title"): raise ValueError("add requires kind/title")
             if c["kind"]=="task" and not (c.get("parent_id") or c.get("parent_ref")):
@@ -474,10 +535,11 @@ def _plan_snapshot(con, changes):
         if op=="add":
             if c.get("parent_id"): parent_ids.add(c["parent_id"])
             elif not c.get("parent_ref"): root=True
-        elif op in {"remove","reorder"} and c.get("item_id"):
+        elif (op in {"remove","reorder"} or op=="update" and "parent_id" in c) and c.get("item_id"):
             row=con.execute("SELECT parent_id FROM items WHERE id=?",(c["item_id"],)).fetchone()
             if row and row[0]: parent_ids.add(row[0])
             elif row: root=True
+            if op=="update": parent_ids.add(c["parent_id"])
     items={}
     for iid in sorted(item_ids | parent_ids):
         row=con.execute("SELECT version,children_version,removed_at FROM items WHERE id=?",(iid,)).fetchone()
@@ -497,7 +559,7 @@ def plan(args, **ctx):
                 if prior:return dumps(prior)
                 status=con.execute("SELECT status FROM work").fetchone()[0]
                 if status=="imported_unreviewed":
-                    if args["changes"] != [{"op":"adopt"}]: raise RuntimeError("ADOPTION_REQUIRED")
+                    if len(args["changes"]) != 1 or args["changes"][0].get("op") != "adopt": raise RuntimeError("ADOPTION_REQUIRED")
                 else: _guard_work(con)
                 _validate_change(con,args["changes"])
                 versions=_plan_snapshot(con,args["changes"])
@@ -519,7 +581,8 @@ def plan(args, **ctx):
                     raise RuntimeError("STALE_PROPOSAL")
                 if p["status"]!="pending": raise RuntimeError("STALE_PROPOSAL")
                 work_status=con.execute("SELECT status FROM work").fetchone()[0]
-                is_adoption=json.loads(p["payload_json"]) == [{"op":"adopt"}]
+                adoption_changes=json.loads(p["payload_json"])
+                is_adoption=len(adoption_changes)==1 and adoption_changes[0].get("op")=="adopt"
                 if work_status=="imported_unreviewed" and not is_adoption: raise RuntimeError("ADOPTION_REQUIRED")
                 if work_status!="imported_unreviewed": _guard_work(con)
                 before_state=_entity_state(con)
@@ -572,8 +635,12 @@ def _apply_plan(con,p,args,session):
             elif op=="cancel": con.execute("UPDATE items SET status='cancelled',version=version+1,updated_at=? WHERE id=?",(t,t,iid))
             elif op=="reopen": con.execute("UPDATE items SET status='planned',completed_at=NULL,version=version+1,updated_at=? WHERE id=?",(t,iid))
             else:
-                fields={k:c[k] for k in ("title","description","position") if k in c}
+                fields={k:c[k] for k in ("title","description","position","parent_id") if k in c}
                 if not fields: raise ValueError("empty update")
+                if "parent_id" in fields and fields["parent_id"]!=row["parent_id"]:
+                    for parent_id in {row["parent_id"],fields["parent_id"]}:
+                        if parent_id: con.execute("UPDATE items SET children_version=children_version+1 WHERE id=?",(parent_id,))
+                        else: con.execute("UPDATE work SET root_items_version=root_items_version+1")
                 con.execute("UPDATE items SET "+",".join(f"{k}=?" for k in fields)+",version=version+1,updated_at=? WHERE id=?",(*fields.values(),t,iid))
         elif op=="work_update":
             fields={k:c[k] for k in ("name","purpose","kind") if k in c}
@@ -582,7 +649,17 @@ def _apply_plan(con,p,args,session):
             con.execute("UPDATE work SET "+",".join(f"{k}=?" for k in fields)+",updated_at=?",(*fields.values(),t))
         elif op=="adopt":
             if con.execute("SELECT status FROM work").fetchone()[0] != "imported_unreviewed": raise RuntimeError("INVALID_TRANSITION")
-            con.execute("UPDATE work SET status='active',updated_at=?",(t,))
+            review=con.execute("SELECT value FROM legacy_meta WHERE key='migration_review_report'").fetchone()
+            if review:
+                report=json.loads(review[0]); count=sum(report.get("counts",{}).values())
+                if count and c.get("acknowledge_migration_review") is not True: raise RuntimeError("MIGRATION_REVIEW_ACK_REQUIRED")
+                if count:
+                    report["acknowledged"]=True
+                    con.execute("UPDATE legacy_meta SET value=? WHERE key='migration_review_report'",(_json(report),))
+            snapshot=con.execute("SELECT value FROM legacy_meta WHERE key='registry_snapshot'").fetchone()
+            destination_status="active"
+            if snapshot and json.loads(snapshot[0]).get("raw",{}).get("status")=="archived": destination_status="archived"
+            con.execute("UPDATE work SET status=?,updated_at=?",(destination_status,t))
     con.execute("UPDATE proposals SET status='applied',confirmation_json=?,applied_at=? WHERE id=?",(_json(args["confirmation"]),t,p["id"]))
     return ok({"proposal_id":p["id"],"status":"applied","refs":{k:v for k,v in refs.items() if k}})
 
@@ -949,10 +1026,14 @@ def _current(con,limit=20):
     outcomes=[r for r in records if r["kind"] in {"result","experiment"}]
     legacy=[r for r in records if r.get("legacy_payload") and not con.execute("SELECT 1 FROM record_links WHERE record_id=? AND item_id IS NOT NULL",(r["id"],)).fetchone()]
     startable=[i for i in items if _can_start(con,i)]
+    registry_row=con.execute("SELECT value FROM legacy_meta WHERE key='registry_snapshot'").fetchone()
+    review_row=con.execute("SELECT value FROM legacy_meta WHERE key='migration_review_report'").fetchone()
     return ok({"work":work,"counts":counts,"goal_counts":goal_counts,"task_counts":task_counts,
         "items":items[:limit],"issues":issues[:limit],"decisions":decisions[:limit],"pending_proposals":proposals[:limit],"suggested_startable":startable[:limit],
         "goals":_bounded(goals,len(goals),limit),"tasks":_bounded(tasks,len(tasks),limit),"records":_bounded(records,len(records),limit),
         "outcomes":_bounded(outcomes,len(outcomes),limit),"files":_bounded(files,len(files),limit),"unassigned_legacy":_bounded(legacy,len(legacy),limit),
+        "legacy_registry":json.loads(registry_row[0]) if registry_row else None,
+        "migration_review":json.loads(review_row[0]) if review_row else None,
         "generated_at":now(),"revision":work["revision"]})
 
 
@@ -979,7 +1060,7 @@ def schemas():
     s={"type":"string","minLength":1,"maxLength":MAX_STRING}
     confirmation={"type":"object","additionalProperties":False,"properties":{
         "summary":{"type":"string","minLength":1,"maxLength":2000}},"required":["summary"]}
-    change={"type":"object","additionalProperties":False,"properties":{"op":{"type":"string","enum":["add","update","remove","reorder","depend","undepend","reopen","cancel","work_update","adopt"]},"ref":s,"kind":{"type":"string","enum":["goal","task","project"]},"name":s,"purpose":s,"parent_id":s,"parent_ref":s,"item_id":s,"item_ref":s,"requires_id":s,"requires_ref":s,"title":s,"description":s,"position":{"type":"integer","minimum":0}},"required":["op"]}
+    change={"type":"object","additionalProperties":False,"properties":{"op":{"type":"string","enum":["add","update","remove","reorder","depend","undepend","reopen","cancel","work_update","adopt"]},"ref":s,"kind":{"type":"string","enum":["goal","task","project"]},"name":s,"purpose":s,"parent_id":s,"parent_ref":s,"item_id":s,"item_ref":s,"requires_id":s,"requires_ref":s,"title":s,"description":s,"position":{"type":"integer","minimum":0},"acknowledge_migration_review":{"type":"boolean"}},"required":["op"]}
     link={"type":"object","additionalProperties":False,"properties":{"item_id":s,"item_ref":s,"relation":{"type":"string","enum":["context","affects","evidence"]}}}
     relation={"type":"object","additionalProperties":False,"properties":{"target_id":s,"target_ref":s,"relation":{"type":"string","enum":["supports","contradicts","evidence_for","follows"]}}}
     file_ref={"type":"object","additionalProperties":False,"properties":{"locator":s,"storage":{"type":"string","enum":["local","corpus","external"]},"role":{"type":"string","enum":["temp","artifact","reference"]},"purpose":s,"handoff_status":{"type":"string","enum":["not_applicable","pending_handoff","accepted","failed"]},"corpus_id":s,"source_locator":s,"item_id":s},"required":["locator","storage","role","purpose"]}
@@ -1190,14 +1271,19 @@ def migrate_candidate(source, candidate_dir):
         raise
 
 
-def verify_candidate(path):
+def verify_candidate(path, evidence_dir=None):
     try:
-        path=Path(path); manifest_path=path.parent/"manifest.json"; checksum_path=path.parent/"manifest.sha256"
+        path=Path(path); evidence=Path(evidence_dir) if evidence_dir else path.parent
+        manifest_path=evidence/"manifest.json"; checksum_path=evidence/"manifest.sha256"
         manifest_bytes=manifest_path.read_bytes(); manifest=json.loads(manifest_bytes)
         manifest_ok=checksum_path.read_text().strip()==hashlib.sha256(manifest_bytes).hexdigest()
         con=_connect(path); integrity=con.execute("PRAGMA integrity_check").fetchone()[0]; foreign_keys=con.execute("PRAGMA foreign_key_check").fetchall(); mapped=con.execute("SELECT COUNT(*) FROM legacy_map").fetchone()[0]
+        schema_query="SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name"
+        with sqlite3.connect(":memory:") as expected_schema:
+            expected_schema.executescript(SCHEMA)
+            schema_ok=[tuple(row) for row in con.execute(schema_query)]==expected_schema.execute(schema_query).fetchall()
         missing=con.execute("SELECT COUNT(*) FROM legacy_map m WHERE (m.new_type='item' AND NOT EXISTS(SELECT 1 FROM items i WHERE i.id=m.new_id)) OR (m.new_type='record' AND NOT EXISTS(SELECT 1 FROM records r WHERE r.id=m.new_id))").fetchone()[0]; mismatches=[]
-        backup=path.parent/"legacy.db"
+        backup=evidence/"legacy.db"
         backup_ok=backup.is_file() and hashlib.sha256(backup.read_bytes()).hexdigest()==manifest.get("source_sha256")
         coverage_ok=False; relationships_ok=False; normalized_ok=False; unresolved_ok=False
         mapping_ok=False; meta_ok=False; identity_ok=False
@@ -1216,8 +1302,38 @@ def verify_candidate(path):
                 actual_maps[key][:2] == value for key,value in expected_maps.items()))
             old_meta={str(r[0]):r[1] for r in old.execute("SELECT key,value FROM meta")} if "meta" in _legacy_tables(old) else {}
             new_meta={str(r[0]):r[1] for r in con.execute("SELECT key,value FROM legacy_meta")}
-            meta_ok=new_meta==old_meta
+            expected_meta=dict(old_meta)
             expected_identity=_legacy_identity(old,Path(manifest.get("source") or backup))
+            association_path=evidence.parent.parent/"central-associations.json"
+            enriched=association_path.is_file() or "registry_snapshot" in new_meta or "registry_snapshot" in manifest
+            if enriched:
+                association=json.loads(association_path.read_text())[evidence.name]
+                central_path=association_path.parent/"central-backup.db"
+                central_hash=hashlib.sha256(central_path.read_bytes()).hexdigest()
+                if central_hash!=association["central_backup_sha256"]: raise ValueError("central backup changed")
+                with sqlite3.connect(f"file:{central_path.resolve()}?mode=ro",uri=True) as central:
+                    central.row_factory=sqlite3.Row
+                    registry=dict(central.execute("SELECT * FROM project_registry WHERE slug=?",(evidence.name,)).fetchone())
+                if str(Path(registry["db_path"]).resolve())!=association["source_path"]:
+                    raise ValueError("central association mismatch")
+                expected_identity=_legacy_identity(old,Path(association["source_path"]))
+                snapshot={"raw":registry,"registry_slug":evidence.name,"internal_slug":expected_identity["slug"],
+                          "source_path":association["source_path"],"central_backup_sha256":central_hash}
+                parentless=[]
+                parent_ids={relation[1] for relation in expected_relations if relation[4]=="parent"}
+                for old_id, raw in expected_rows.get("tasks",{}).items():
+                    if old_id not in parent_ids:
+                        mapped_row=con.execute("SELECT new_id FROM legacy_map WHERE old_table='tasks' AND old_id=?",(old_id,)).fetchone()
+                        parentless.append({"legacy_id":old_id,"item_id":mapped_row[0],"raw":raw})
+                report={"counts":{"parentless_tasks":len(parentless),"unresolved_refs":len(unresolved)},
+                        "parentless_tasks":parentless,"unresolved_refs":unresolved,"acknowledged":False,"resolved":False}
+                for key,value in {"registry_snapshot":snapshot,"migration_review_report":report}.items():
+                    if key in old_meta: raise ValueError("reserved legacy metadata collision")
+                    if manifest.get(key)!=value: raise ValueError("registry/review manifest mismatch")
+                    if key not in new_meta or json.loads(new_meta[key])!=value: raise ValueError("registry/review metadata mismatch")
+                    expected_meta[key]=new_meta[key]
+                expected_identity["name"]=registry.get("name") or expected_identity["name"]
+            meta_ok=new_meta==expected_meta
             work_identity=con.execute("SELECT slug,name,purpose FROM work").fetchone()
             identity_ok=tuple(work_identity)==(expected_identity["slug"],expected_identity["name"],expected_identity["purpose"])
             for m in con.execute("SELECT * FROM legacy_map"):
@@ -1254,10 +1370,10 @@ def verify_candidate(path):
             old.close()
         logical=_logical_manifest(con); logical_ok=logical==manifest.get("logical")
         con.close()
-        return {"ok":integrity=="ok" and not foreign_keys and missing==0 and not mismatches and manifest_ok and logical_ok and backup_ok and coverage_ok and normalized_ok and relationships_ok and unresolved_ok and mapping_ok and meta_ok and identity_ok,
+        return {"ok":integrity=="ok" and schema_ok and not foreign_keys and missing==0 and not mismatches and manifest_ok and logical_ok and backup_ok and coverage_ok and normalized_ok and relationships_ok and unresolved_ok and mapping_ok and meta_ok and identity_ok,
                 "integrity":integrity,"foreign_key_errors":len(foreign_keys),"mapped":mapped,"missing":missing,
                 "mismatches":mismatches,"manifest_ok":manifest_ok,"logical_ok":logical_ok,
                 "backup_ok":backup_ok,"coverage_ok":coverage_ok,"normalized_ok":normalized_ok,
                 "relationships_ok":relationships_ok,"unresolved_ok":unresolved_ok,
-                "mapping_ok":mapping_ok,"meta_ok":meta_ok,"identity_ok":identity_ok}
+                "mapping_ok":mapping_ok,"meta_ok":meta_ok,"identity_ok":identity_ok,"schema_ok":schema_ok}
     except Exception as e:return {"ok":False,"error":str(e)}

@@ -1,20 +1,7 @@
-"""fact-infra plugin — 科研项目管理的事实真相源（Fact Layer).
+"""fact-infra v2.1: five confirmed workflow tools for projects and light work.
 
-架构（见 DESIGN.md）：
-- 每个项目一个 fact.db（/workspace/projects/<slug>/fact.db），记录
-  tasks / decisions / issues / experiments 业务事实
-- 中央 fact-index.db（~/.hermes/fact-index.db）存 journals（期刊画像，
-  跨项目共享）与 project_registry（项目注册/状态快照）
-- 与 kanban 不同层级：kanban 管任务队列（执行），fact 管事实记录（真相源）
-- 不做 markdown 双写：fact.db 是唯一真源
-
-工具集（toolset="fact"）：
-  fact_init / fact_status / fact_query / fact_index / fact_archive
-  fact_task_add / fact_task_update
-  fact_decision_add / fact_decision_resolve
-  fact_issue_open / fact_issue_resolve
-  fact_exp_log
-  fact_journal_query / fact_journal_upsert
+Per-work SQLite facts; shared central navigation; corpus owns journal/reference
+profiles. Legacy handlers below are retained for compatibility tests only.
 """
 
 from __future__ import annotations

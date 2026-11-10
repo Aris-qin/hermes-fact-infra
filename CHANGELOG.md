@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.1.0 — 2026-11-10
+
+- 保持五工具接口和 schema v3，新增离线中央交接 prepare/verify/register。
+- 保留中文项目名称、归档状态、原始登记及旧 slug 别名；未归属任务与缺失引用显式待复核。
+- 交接校验涵盖源/WAL、候选/最终文件、原始备份、路径与别名冲突、并发回执及事务回滚。
+- 支持经确认改挂既有 task；修复旧收尾/接管等边界。
+- 标准 Hermes profiles 共用中央导览并识别 SDK context-local home；显式索引覆盖与独立测试 home 保持隔离。
+- 发布包不含私有数据库、密钥或生产备份。
+
+
 ## v2.0.0 — 2026-11-08
 
 Breaking release，来自隔离 v0.4.0 候选；数据库 schema 为 v3。

@@ -1,5 +1,5 @@
 name: fact-infra
-version: 2.0.0
+version: 2.1.0
 stale_days: 14
 description: "Fact layer v3: five confirmed-workflow tools, one SQLite truth source per project or light work."
 author: "Q + adai"

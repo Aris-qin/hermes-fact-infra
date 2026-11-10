@@ -1,6 +1,6 @@
-# hermes-fact-infra v2.0.0
+# hermes-fact-infra v2.1.0
 
-面向 Hermes Agent 的项目与轻量工作事实层。发布版本是 **2.0.0**，SQLite 数据模型版本是 **schema v3**；二者不是同一个版本号。此版由隔离验证的 v0.4.0 候选整理发布。
+面向 Hermes Agent 的项目与轻量工作事实层。发布版本是 **2.1.0**，SQLite 数据模型版本是 **schema v3**；二者不是同一个版本号。此版补齐 v2.0.0 的中央登记交接、多 profile 共享导览及升级校验。
 
 ## 这版解决什么
 
@@ -22,7 +22,7 @@
 
 ## 存储与职责
 
-每项工作一个 `fact.db`，是业务事实唯一真源。`FACT_WORKSPACE_ROOT` 默认为 `/workspace`，新建完整项目在 `projects/<slug>/`，轻量工作在 `work/<slug>/`。`root_path` 可显式覆盖。中央 `fact-index.db` 和派生 `catalog.json` 只做导览，不负责跨项目调度。
+每项工作一个 `fact.db`，是业务事实唯一真源。`FACT_WORKSPACE_ROOT` 默认为 `/workspace`，新建完整项目在 `projects/<slug>/`，轻量工作在 `work/<slug>/`。`root_path` 可显式覆盖。标准 Hermes profiles 共用根目录中央索引；`FACT_INDEX_DB` 可显式覆盖，独立自定义 home 仍隔离。中央 `fact-index.db` 和派生 `catalog.json` 只做导览，不负责跨项目调度。
 
 当前状态从事实库读取生成；历史随事实在同一 SQLite 事务中追加，不覆盖旧历史。Git 负责源码和可选导出归档，不是业务历史的唯一查询入口。
 
@@ -40,7 +40,7 @@ goal/task 可批量提议，展示差异并由用户确认后 `apply`；新增�
 
 这是源码发布，不代表已在任何生产环境部署。请在对应 Hermes profile 中安装并启用 `plugin/` 下的插件，先在独立测试环境确认插件发现和工具注册。插件依赖 Hermes 提供的 `register_tool`、`register_skill` 接口；运行时数据层仅使用 Python 标准库。离线工具从仓库根目录运行。
 
-**从旧版升级不是直接覆盖数据库。**旧 schema 不会自动原地升级到 v3。先备份并使用只读副本演练，在独立候选目录执行：
+**从旧版升级不是直接覆盖数据库。**旧 schema 不会自动原地升级到 v3。多项目应使用 handoff-prepare → handoff-verify → handoff-register 流程，见 [中央交接说明](docs/central-handoff-rollout-readiness-zh.md)。先冻结旧写入、保留源备份，最终路径必须显式给出；维护命令本身不替换文件。先备份并使用只读副本演练，在独立候选目录执行：
 
 ```sh
 python3 scripts/fact_maintenance.py migrate --source /path/to/legacy-copy/fact.db --candidate /path/to/new-candidate
@@ -64,11 +64,11 @@ python3 -m compileall -q plugin scripts
 
 旧手工 E2E 模块在 pytest 收集阶段受保护跳过，不可直接作为新版自动化入口。`scripts/completion_harness.py` 为可选 SDK/模型集成夹具：SDK 验证需要安装 Hermes；模型验证需要另行配置凭据并产生 API 费用，确认消息为模拟，不代表真人审批。
 
-本次发布的实际复测与限制见 [v2.0.0 验证报告](docs/release-v2.0.0-verification.md)，更新内容见 [CHANGELOG](CHANGELOG.md)。
+本次发布的实际复测与限制见 [v2.1.0 验证报告](docs/release-v2.1.0-verification.md)，更新内容见 [CHANGELOG](CHANGELOG.md)。
 
 ## 已知边界
 
-生产迁移、真实 WebUI/网关端到端和真实 corpus 集成未完成。建库已验证进程崩溃原子发布，不承诺超出底层文件系统的断电持久性；崩溃遗留 staging 不会自动全盘清理。未知旧引用需人工复核。此前测试隔离事故见 [披露](docs/isolation-disclosure.md)，不宣称开发过程全程零越界。
+通用生产迁移仍需按环境批准并保留回退；本次本机部署及基本测试见发布报告，真实 corpus 接收集成未完成。建库已验证进程崩溃原子发布，不承诺超出底层文件系统的断电持久性；崩溃遗留 staging 不会自动全盘清理。未知旧引用需人工复核。此前测试隔离事故见 [披露](docs/isolation-disclosure.md)，不宣称开发过程全程零越界。
 
 `docs/legacy/` 和日期化旧文档是历史资料，不是 v2 当前操作指南。
 

@@ -6,6 +6,7 @@
 - `fact_read` rejects fields irrelevant to the selected action. Entity `detail` accepts `id`; collection `detail` accepts `collection`, `limit`, and `cursor`; `current` accepts neither selector.
 - Plans revalidate the complete dependency graph at apply time, including concurrent proposals, forward references, removed/missing nodes, same-kind edges, and cycles. Forward `parent_ref` additions materialize in dependency order.
 - Imported work is activated only by a confirmed plan whose sole change is `{ "op": "adopt" }`; other planning and mutation remain blocked while `imported_unreviewed`.
+- A migrated work with unresolved references or parentless tasks requires `{ "op": "adopt", "acknowledge_migration_review": true }`. Acknowledgment is recorded but does not mark review items resolved. A legacy archived work adopts to `archived`, never to active.
 - Completion confirmation binds to work lifecycle and relevant dependency edges. Archive or a new prerequisite makes an older completion proposal stale.
 - A resolved issue must retain a non-empty final `resolution`, including after payload replacement.
 
@@ -44,6 +45,73 @@ is proposal-bound audit/orchestration, not tamper-proof proof of human authoriza
 are recorded as audit context; the handlers do not enforce same-session authorization. The caller
 must obtain the user's approval for the exact proposal before apply/confirm, including after a
 session change.
+
+## Offline legacy central handoff (not a model tool)
+
+This maintenance workflow preserves the public surface at exactly five tools. It never copies to,
+replaces, or switches a final work path. Prepare snapshots the old central SQLite database with the
+SQLite backup API (including committed WAL), retains `project_registry`, journals, and every raw
+registry column, migrates candidates, records source paths separately, and requires an explicit
+final DB path for every registry slug.
+
+```bash
+python scripts/fact_maintenance.py handoff-prepare \
+  --old-index /offline/old-index.db \
+  --output /offline/handoff \
+  --destinations /offline/final-paths.json
+python scripts/fact_maintenance.py handoff-verify --handoff /offline/handoff
+# Operator finalizes each candidate at the exact final path using a no-clobber procedure.
+python scripts/fact_maintenance.py handoff-verify --handoff /offline/handoff --final
+python scripts/fact_maintenance.py handoff-register \
+  --handoff /offline/handoff --index /offline/new-index.db --request-id rollout-001
+python scripts/fact_maintenance.py reindex --index /offline/new-index.db
+```
+
+`final-paths.json` is an object from every old registry slug to an absolute final `fact.db` path.
+Prepare writes an immutable checksum-protected plan, a complete central backup, independently
+verified candidates, raw registry metadata, and migration-review reports. Exact prepare and register
+retries return the stored result; conflicting retries fail. Registration validates the actual final
+file identity, checksum, integrity, registry snapshot, aliases, and work namespace before one central
+transaction. A batch failure rolls the transaction back. Catalog JSON is derived and rebuildable;
+failure to rebuild it does not roll back or disguise committed registration. This is SQLite
+transactional registration, not a claim of atomic multi-database replacement or power-loss immunity.
+
+### Independent RED corrections (2026-11-10)
+
+- Prepare retries derive the response from the checksum-validated plan, compare the saved response
+  exactly, and independently verify candidates. Changed legacy sources or old central content reject
+  prepare retries and new registrations. Snapshot fingerprints read logical SQLite content including
+  committed WAL; checkpoint placement and read-only clients' `-shm` updates are not content changes.
+- Final destinations must be distinct and must not overlap sources, the old index, SQLite sidecars,
+  or handoff artifacts. Registry slugs cannot escape the staging tree. The registration target also
+  cannot overlap protected input/output database artifacts.
+- Independent verification reads the actual selected DB, including its WAL, validates the current v3
+  schema, and derives original metadata, relationships, raw review rows/counts, and registry enrichment
+  from retained source/central backups. `central-associations.json` binds candidate directories to the
+  retained central backup independently of generated manifests. Original metadata uses exact key/value
+  equality, including NULL versus missing; only the two documented handoff metadata keys are added.
+  A source already using either reserved enrichment key is rejected rather than overwritten.
+- Registration verifies both candidate and final DB independently before committing. Schema creation,
+  receipt recheck, all ID/slug/alias/path conflict checks, batch updates, and receipt insertion execute
+  after `BEGIN IMMEDIATE` in one transaction. Concurrent identical request IDs return the same receipt.
+  A committed receipt is replayed even if live source/final data later advances; it is not a new write.
+  A new request cannot re-register an already registered work identity. Rollback restores existing
+  registry content and schema; opening a previously absent target can leave an empty SQLite file.
+- Create and catalog refresh share registration's ID/slug/alias namespace. Creation checks conflicts
+  under a central write lock before publishing a local DB, and rechecks an exact concurrent create
+  receipt after acquiring that lock. Aliases survive refreshes and appear in rebuilt catalog JSON.
+- Existing tasks can be assigned/reparented with a confirmed ordinary plan change:
+  `{"op":"update","item_id":"task-id","parent_id":"goal-id"}`. Both IDs must identify live items
+  with task/goal kinds respectively. The proposal guards the task and old/new parents' versions and
+  child membership versions (and root membership for a previously parentless task). Apply increments
+  old/new membership versions and commits the move, audit history, and receipt atomically. No link is
+  inferred and acknowledgment alone does not claim that migration review issues are resolved.
+
+Checksums and retained backup associations detect generated candidate/manifest corruption, not a
+hostile actor rewriting every trusted original backup and association. SQLite registration does not
+lock all external source/final files against unrelated writers; operators must quiesce publication
+and source editing during a real handoff. This implementation neither publishes final files nor
+overwrites advanced final data. User confirmation remains caller-supplied audit context, not a signature.
 # Completion-gate limits and publication guarantees
 
 All five handler boundaries reject non-object arguments, non-JSON values, non-finite

@@ -29,7 +29,7 @@ def sdk_harness(root: Path):
     os.environ.update(HERMES_HOME=str(home), FACT_INDEX_DB=str(root / "index.db"),
                       FACT_WORKSPACE_ROOT=str(root / "workspace"))
     manager = PluginManager(scope_key=str(home))
-    manifest = PluginManifest(name="fact-infra", version="2.0.0", source="project",
+    manifest = PluginManifest(name="fact-infra", version="2.1.0", source="project",
                               path=str(REPO / "plugin"), skill_namespace="fact")
     ctx = PluginContext(manifest, manager)
     plugin.register(ctx)

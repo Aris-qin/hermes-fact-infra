@@ -81,8 +81,8 @@ def test_b4_zero_byte_zombie(fake_root):
     assert z and z[0]["status"] == "zombie (0-byte)"
 
 
-def test_b5_heuristic_goal_extraction():
-    pmd = Path("/tmp/fake-progress.md")
+def test_b5_heuristic_goal_extraction(tmp_path):
+    pmd = tmp_path / "fake-progress.md"
     pmd.write_text(
         "# My Project\n\n## Now\n### Goal A\n- item\n\n## Done\n- Completed Goal\n\n## Next\n### Goal C\n",
         encoding="utf-8",
