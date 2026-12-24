@@ -1,0 +1,7 @@
+{
+  "name": "fact-infra",
+  "label": "Fact",
+  "version": "3.0.0",
+  "tab": {"hidden": true},
+  "api": "plugin_api.py"
+}

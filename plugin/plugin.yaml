@@ -1,0 +1,12 @@
+name: fact-infra
+version: 3.0.0
+stale_days: 14
+description: "Fact layer v3 with scoped project reads and a desktop board for original Fact Tasks."
+author: "Q + adai"
+provides_tools:
+  - fact_create
+  - fact_read
+  - fact_plan
+  - fact_record
+  - fact_finish
+requires_env: []
